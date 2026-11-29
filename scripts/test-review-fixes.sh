@@ -581,6 +581,12 @@ if command -v jq >/dev/null 2>&1; then
 	migrate_default_intel_max_entries "$CONF_TEST/config.json" "$ROOT/assets/config/config.json.template"
 	[ "$(jq -r '.intel.max_entries' "$CONF_TEST/config.json")" = "120000" ] \
 		|| fail "custom intel.source_url had its max_entries overwritten"
+
+	jq '.intel.max_entries = 120000 | .intel.sources = [{"name":"primary","source_url":"https://example.invalid/a.txt","min_entries":1}]' \
+		"$ROOT/assets/config/config.json.template" > "$CONF_TEST/config.json"
+	migrate_default_intel_max_entries "$CONF_TEST/config.json" "$ROOT/assets/config/config.json.template"
+	[ "$(jq -r '.intel.max_entries' "$CONF_TEST/config.json")" = "120000" ] \
+		|| fail "multi-source intel.max_entries=120000 was overwritten despite intel.sources being configured"
 fi
 
 # Removing abuseguard from the caddy group must fail loudly if membership persists.

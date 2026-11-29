@@ -70,10 +70,18 @@ fn agent(timeout: Duration) -> ureq::Agent {
         .build()
 }
 
+const MAX_HTTP_BODY_BYTES: u64 = 32 * 1024 * 1024;
+
 // http_get mirrors intel.go httpGet: uses the token only over https, follows
 // up to 10 redirects by hand, and drops Authorization on any redirect that is
-// not https-and-same-host. Body capped at 32 MiB (LimitReader parity).
+// not https-and-same-host. Responses exceeding 32 MiB fail closed instead of
+// being truncated, and errors omit URLs so private subscription tokens never
+// leak into logs or status files.
 pub fn http_get(url: &str, token: &str) -> Result<Vec<u8>, String> {
+    http_get_with_limit(url, token, MAX_HTTP_BODY_BYTES)
+}
+
+fn http_get_with_limit(url: &str, token: &str, max_body_bytes: u64) -> Result<Vec<u8>, String> {
     let a = agent(Duration::from_secs(60));
     let use_token = !token.is_empty() && url_startswith_https(url);
     let original_host = url_host(url).to_string();
@@ -91,11 +99,14 @@ pub fn http_get(url: &str, token: &str) -> Result<Vec<u8>, String> {
         let resp = match req.call() {
             Ok(r) => r,
             Err(ureq::Error::Status(code, r)) => {
-                // 4xx/5xx: Go reads status after draining; errors on !=200.
+                // 4xx/5xx: omit URL so query/path credentials stay out of logs.
                 let _ = r;
-                return Err(format!("GET {} -> HTTP {}", url, code));
+                return Err(format!("HTTP {}", code));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(ureq::Error::Transport(t)) => {
+                // ureq::Transport::to_string embeds the full URL; report kind only.
+                return Err(format!("transport error ({:?})", t.kind()));
+            }
         };
         let status = resp.status();
         if (300..400).contains(&status) {
@@ -107,13 +118,20 @@ pub fn http_get(url: &str, token: &str) -> Result<Vec<u8>, String> {
             current = resolve_location(&current, &loc)?;
             continue;
         }
+        if status != 200 {
+            return Err(format!("HTTP {}", status));
+        }
         let mut body = Vec::new();
         resp.into_reader()
-            .take(32 * 1024 * 1024u64)
+            .take(max_body_bytes.saturating_add(1))
             .read_to_end(&mut body)
-            .map_err(|e| e.to_string())?;
-        if status != 200 {
-            return Err(format!("GET {} -> HTTP {}", url, status));
+            .map_err(|e| format!("read response failed ({:?})", e.kind()))?;
+        if body.len() as u64 > max_body_bytes {
+            return Err(if max_body_bytes == MAX_HTTP_BODY_BYTES {
+                "response exceeds 32 MiB limit".to_string()
+            } else {
+                format!("response exceeds {} byte limit", max_body_bytes)
+            });
         }
         return Ok(body);
     }
@@ -202,7 +220,7 @@ fn resolve_location(base: &str, loc: &str) -> Result<String, String> {
     }
     let (scheme, host, path) = url_split(base);
     if scheme.is_empty() {
-        return Err(format!("invalid redirect location {}", loc));
+        return Err("invalid redirect location".to_string());
     }
     if loc.starts_with('/') {
         return Ok(format!("{}://{}{}", scheme, host, loc));
@@ -261,10 +279,33 @@ mod tests {
     }
 
     #[test]
-    fn http_get_errors_on_http_status() {
+    fn http_get_errors_on_http_status_without_leaking_url() {
         let srv = start_server(|_| HttpResp::status(404));
-        let err = http_get(&srv.url, "").unwrap_err();
-        assert!(err.contains("HTTP 404"), "err={}", err);
+        let secret_url = format!("{}/private-path/feed.txt?token=supersecret42", srv.url);
+        let err = http_get(&secret_url, "").unwrap_err();
+        assert_eq!(err, "HTTP 404");
+        assert!(!err.contains("private-path") && !err.contains("supersecret42"));
+    }
+
+    #[test]
+    fn http_get_transport_error_does_not_leak_url() {
+        let err = http_get("http://127.0.0.1:1/secret-path?api_key=tok999", "").unwrap_err();
+        assert!(err.starts_with("transport error ("), "err={}", err);
+        assert!(
+            !err.contains("secret-path") && !err.contains("tok999") && !err.contains("127.0.0.1"),
+            "err leaked url: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn http_get_rejects_oversized_response_instead_of_truncating() {
+        let exact = start_server(|_| HttpResp::body("12345678"));
+        assert_eq!(http_get_with_limit(&exact.url, "", 8).unwrap(), b"12345678");
+
+        let oversized = start_server(|_| HttpResp::body("123456789"));
+        let err = http_get_with_limit(&oversized.url, "", 8).unwrap_err();
+        assert!(err.contains("exceeds"), "err={}", err);
     }
 
     #[test]

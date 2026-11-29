@@ -1698,14 +1698,15 @@ log "引擎：$PROBED_BINARY_VERSION_OUTPUT"
 
 # --- config, whitelist, key (only if absent) ---------------------------------
 migrate_default_intel_max_entries() {
-	local cfg="$1" tmpl="$2" tmpl_url tmpl_max cur_url cur_max tmp
+	local cfg="$1" tmpl="$2" tmpl_url tmpl_max cur_url cur_max cur_sources tmp
 	[ -f "$cfg" ] && [ -f "$tmpl" ] || return 0
 	command -v jq >/dev/null 2>&1 || return 0
 	tmpl_url="$(jq -r '.intel.source_url // empty' "$tmpl" 2>/dev/null)" || return 0
 	tmpl_max="$(jq -r '.intel.max_entries // empty' "$tmpl" 2>/dev/null)" || return 0
 	cur_url="$(jq -r '.intel.source_url // empty' "$cfg" 2>/dev/null)" || return 0
 	cur_max="$(jq -r '.intel.max_entries // empty' "$cfg" 2>/dev/null)" || return 0
-	if [ -n "$tmpl_url" ] && [ "$cur_url" = "$tmpl_url" ] && [ "$cur_max" = "120000" ] \
+	cur_sources="$(jq -r '(.intel.sources // []) | if type == "array" then length else 1 end' "$cfg" 2>/dev/null)" || return 0
+	if [ "$cur_sources" = "0" ] && [ -n "$tmpl_url" ] && [ "$cur_url" = "$tmpl_url" ] && [ "$cur_max" = "120000" ] \
 		&& [ -n "$tmpl_max" ] && [ "$tmpl_max" != "120000" ]; then
 		tmp="$(mktemp "$cfg.tmp.XXXXXX")" || return 1
 		if ! jq --argjson m "$tmpl_max" '.intel.max_entries = $m' "$cfg" > "$tmp"; then

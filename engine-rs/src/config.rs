@@ -13,6 +13,42 @@ pub struct PathsCfg {
     pub reports_dir: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(serde::Deserialize, Debug, Clone)]
+pub struct IntelSourceCfg {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub source_url: String,
+    #[serde(default)]
+    pub commit_url: String,
+    #[serde(default)]
+    pub token_file: String,
+    #[serde(default)]
+    pub min_entries: i64,
+    #[serde(default)]
+    pub max_entries: i64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for IntelSourceCfg {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            source_url: String::new(),
+            commit_url: String::new(),
+            token_file: String::new(),
+            min_entries: 0,
+            max_entries: 0,
+            enabled: true,
+        }
+    }
+}
+
 #[derive(serde::Deserialize, Default, Debug, Clone)]
 pub struct IntelCfg {
     #[serde(default)]
@@ -25,6 +61,8 @@ pub struct IntelCfg {
     pub min_entries: i64,
     #[serde(default)]
     pub max_entries: i64,
+    #[serde(default)]
+    pub sources: Vec<IntelSourceCfg>,
 }
 
 #[derive(serde::Deserialize, Default, Debug, Clone)]
