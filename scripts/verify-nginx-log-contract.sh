@@ -317,8 +317,8 @@ read -r _ _ <<<"$(req "$TRUSTED_SRC" "$TRUSTED_DST" '/?token=QUERYSECRET' \
 read -r _ _ <<<"$(req "$TRUSTED_SRC" "$TRUSTED_DST" '/.ENV' \
 	--http1.1 -H 'CF-Connecting-IP: 203.0.113.91')"
 
-# Legitimate /phpmyadmin assets returning 200 must NOT be tagged as probes on
-# either HTTP/1.1 or HTTP/2.
+# Legitimate /phpmyadmin and /cgi-bin assets returning 200 must NOT be tagged
+# as probes or confirmed_trap on passthrough sites.
 for pma_path in /phpmyadmin /phpmyadmin/index.php /phpmyadmin/js/app.js \
 	/phpmyadmin/themes/pmahomme/css/theme.css /phpmyadmin/favicon.ico; do
 	read -r _ pma_code <<<"$(req "$TRUSTED_SRC" "$TRUSTED_DST" "$pma_path" \
@@ -329,6 +329,12 @@ for pma_path in /phpmyadmin /phpmyadmin/index.php /phpmyadmin/js/app.js \
 	[ "$v" = 2 ] && [ "$pma_code" = 200 ] \
 		|| fail "legitimate phpMyAdmin h2 path $pma_path returned HTTP/$v $pma_code"
 done
+: > "$TMP/upstream.jsonl"
+read -r _ cgi_code <<<"$(req "$TRUSTED_SRC" "$TRUSTED_DST" /cgi-bin/app.cgi \
+	--http1.1 -H 'CF-Connecting-IP: 203.0.113.93')"
+[ "$cgi_code" = 200 ] || fail "legitimate /cgi-bin/app.cgi returned HTTP $cgi_code (expected upstream 200)"
+sleep 0.2
+[ -s "$TMP/upstream.jsonl" ] || fail "passthrough /cgi-bin/app.cgi did not reach upstream"
 
 # TLS SNI is case-insensitive (RFC 6066) while $ssl_server_name keeps client
 # case. Mixed case must reach the site; a wrong Host or missing SNI must still
@@ -421,11 +427,16 @@ ok 'real Nginx wrote the privacy-trimmed JSON log'
 jq -s -e '
 	length >= 6 and
 	all(.[];
-		(keys == ["caddy_abuseguard_probe","caddy_abuseguard_site","client_ip","proto","ts"])
+		(keys == ["bad_host","caddy_abuseguard_probe","caddy_abuseguard_site","client_ip","method_class","proto","site_id","source_kind","status_class","trap","ts"])
 		and (.ts | type == "number" and . > 1000000000)
 		and (.caddy_abuseguard_site == "protected")
-		and (.caddy_abuseguard_probe == "" or .caddy_abuseguard_probe == "web-probe"))
-' "$LOG" >/dev/null || fail 'log schema is not the exact privacy-trimmed field set'
+		and (.caddy_abuseguard_probe == "" or .caddy_abuseguard_probe == "web-probe")
+		and (.source_kind == "direct" or .source_kind == "trusted_proxy")
+		and (.trap == "" or .trap == "candidate" or .trap == "confirmed_trap")
+		and (.bad_host == "" or .bad_host == "1")
+		and (.method_class == "safe" or .method_class == "write")
+		and (.status_class | IN("2xx","3xx","401","403","404","429","4xx","5xx","other")))
+' "$LOG" >/dev/null || fail 'log schema is not the exact G2 privacy-trimmed field set'
 grep -q '"client_ip":"203.0.113.77"' "$LOG" \
 	|| fail 'trusted CF-Connecting-IP was not used as client_ip'
 grep -q '"client_ip":"203.0.113.88"' "$LOG" \
@@ -435,18 +446,31 @@ grep -q '"client_ip":"198.18.0.2"' "$LOG" \
 if grep -q '203.0.113.66' "$LOG"; then
 	fail 'untrusted CF-Connecting-IP spoof reached the log'
 fi
-for secret in QUERYSECRET HEADERSECRET PRIVATESECRET BODYSECRET '/.env'; do
+for secret in QUERYSECRET HEADERSECRET PRIVATESECRET BODYSECRET '/.env' '/cgi-bin/app.cgi' 'example.test'; do
 	if grep -q -- "$secret" "$LOG"; then fail "privacy leak in access log: $secret"; fi
 done
 probes="$(jq -s '[.[] | select(.caddy_abuseguard_probe == "web-probe")] | length' "$LOG")"
 [ "$probes" -eq 4 ] || fail "expected exactly 4 tagged probes (3 h1 + 1 h2 /.env), got $probes"
-jq -s -e 'any(.[]; .client_ip == "203.0.113.91" and .caddy_abuseguard_probe == "web-probe")' \
-	"$LOG" >/dev/null || fail 'mixed-case probe path was not tagged web-probe'
+jq -s -e 'any(.[]; .client_ip == "203.0.113.91" and .caddy_abuseguard_probe == "web-probe" and .trap == "candidate")' \
+	"$LOG" >/dev/null || fail 'mixed-case probe path was not tagged web-probe + candidate'
 jq -s -e '
 	([.[] | select(.client_ip == "203.0.113.92")] | length == 10) and
-	([.[] | select(.client_ip == "203.0.113.92" and .caddy_abuseguard_probe != "")] | length == 0)
-' "$LOG" >/dev/null || fail 'legitimate 200 /phpmyadmin requests were unexpectedly tagged as probes'
-ok 'trusted/untrusted header behaviour, IPv6 trust, non-probe /phpmyadmin, and privacy fields hold'
+	([.[] | select(.client_ip == "203.0.113.92" and (.caddy_abuseguard_probe != "" or .trap != ""))] | length == 0)
+' "$LOG" >/dev/null || fail 'legitimate 200 /phpmyadmin requests were unexpectedly tagged'
+jq -s -e '
+	([.[] | select(.client_ip == "203.0.113.93")] | length == 1) and
+	([.[] | select(.client_ip == "203.0.113.93" and .caddy_abuseguard_probe == "" and .trap == "" and .status_class == "2xx")] | length == 1)
+' "$LOG" >/dev/null || fail 'legitimate 200 /cgi-bin request was unexpectedly tagged as probe or trap'
+jq -s -e '
+	any(.[]; .client_ip == "198.18.0.2" and .source_kind == "direct") and
+	any(.[]; .client_ip == "203.0.113.77" and .source_kind == "trusted_proxy") and
+	any(.[]; .client_ip == "203.0.113.88" and .source_kind == "trusted_proxy") and
+	any(.[]; .client_ip == "203.0.113.79" and .method_class == "write") and
+	any(.[]; .bad_host == "1" and .status_class == "404") and
+	any(.[]; (.site_id | test("^s_[0-9a-f]{8}$"))) and
+	([.[] | select(.trap == "confirmed_trap")] | length == 0)
+' "$LOG" >/dev/null || fail 'G2 source_kind/site_id/bad_host/method_class/candidate-trap assertions failed'
+ok 'trusted/untrusted source_kind, IPv6 trust, non-probe /phpmyadmin & /cgi-bin, bad_host, and privacy fields hold'
 
 # --- real fail2ban filters against the real log ----------------------------
 extract_match_count() {
@@ -490,6 +514,47 @@ fi
 ok "legacy broad filter would have matched $legacy_n line(s) (correctly rejected by exact-0 contract)"
 check_filter_exact caddy-abuseguard-probe-h1.conf 3
 check_filter_exact caddy-abuseguard-probe-h2.conf 1
+
+# --- opt-in local-terminating trap snippet verification --------------------
+# Enable abuseguard-traps.conf on the managed site, reload Nginx, and prove
+# /.env terminates locally with 404 (0 upstream hits, trap=confirmed_trap)
+# while /cgi-bin/app.cgi STILL reaches upstream 200 (cgi trap stays opt-in).
+SITE_AVAIL="$NGINX_SITES_AVAILABLE/abuseguard-example.test.conf"
+python3 - "$SITE_AVAIL" "$NGINX_SNIPPETS_DIR/abuseguard-traps.conf" <<'PY'
+import sys
+path, inc = sys.argv[1], sys.argv[2]
+txt = open(path, encoding="utf-8").read()
+marker = "    location / {\n"
+assert marker in txt, "location / marker not found"
+txt = txt.replace(marker, f'    include "{inc}";\n{marker}', 1)
+open(path, "w", encoding="utf-8").write(txt)
+PY
+nginx_validate || fail 'managed site with opt-in abuseguard-traps.conf failed nginx -t'
+old_workers="$(pgrep -P "$MASTER_PID" | sort -n | tr '\n' ' ')"
+nginx_reload || fail 'Nginx failed to reload with opt-in abuseguard-traps.conf'
+# Wait for draining old workers to exit so the test request is guaranteed to
+# hit the reloaded worker generation rather than a shutting-down worker.
+for _ in $(seq 1 50); do
+	cur_workers="$(pgrep -P "$MASTER_PID" | sort -n | tr '\n' ' ')"
+	overlap=0
+	for w in $old_workers; do
+		case " $cur_workers " in *" $w "*) overlap=1 ;; esac
+	done
+	[ "$overlap" = 0 ] && [ -n "$cur_workers" ] && break
+	sleep 0.1
+done
+: > "$TMP/upstream.jsonl"
+read -r _ trap_code <<<"$(req 198.18.0.2 198.18.0.1 /.env --http1.1)"
+[ "$trap_code" = 404 ] || fail "opt-in local trap /.env returned HTTP $trap_code (expected 404)"
+sleep 0.2
+[ ! -s "$TMP/upstream.jsonl" ] || fail "opt-in local trap /.env reached upstream: $(cat "$TMP/upstream.jsonl")"
+read -r _ cgi2_code <<<"$(req 198.18.0.2 198.18.0.1 /cgi-bin/app.cgi --http1.1)"
+[ "$cgi2_code" = 200 ] || fail "opt-in default trap unexpectedly blocked /cgi-bin/app.cgi (HTTP $cgi2_code)"
+sleep 0.3
+[ "$(wc -l < "$TMP/upstream.jsonl")" -eq 1 ] || fail "expected 1 upstream hit (/cgi-bin/app.cgi) after enabling traps"
+jq -s -e 'any(.[]; .client_ip == "198.18.0.2" and .source_kind == "direct" and .trap == "confirmed_trap" and .status_class == "404")' \
+	"$LOG" >/dev/null || fail 'opt-in local trap did not log confirmed_trap + 404 + direct'
+ok 'opt-in local trap terminates /.env at Nginx (0 upstream hits) while /cgi-bin stays proxied'
 
 # --- real logrotate entry + reopen -----------------------------------------
 before_lines="$(wc -l < "$LOG")"

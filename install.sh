@@ -1384,6 +1384,15 @@ if ! id abuseguard >/dev/null 2>&1; then
 	log "创建系统用户 'abuseguard'"
 	useradd --system --user-group --shell /usr/sbin/nologin abuseguard
 fi
+# Grant read-only log group membership so the zero-capability analyzer can tail
+# proxy access logs without root privileges.
+if [ "$PROXY_MODE" = caddy ]; then
+	if getent group caddy >/dev/null 2>&1; then
+		usermod -aG caddy abuseguard >/dev/null 2>&1 || warn "警告：无法将 abuseguard 加入 caddy 日志读组。"
+	fi
+elif getent group adm >/dev/null 2>&1; then
+	usermod -aG adm abuseguard >/dev/null 2>&1 || warn "警告：无法将 abuseguard 加入 adm 日志读组。"
+fi
 
 # --- directories -------------------------------------------------------------
 install -d -m 0755 "$LIBEXEC_DIR"
@@ -2031,6 +2040,7 @@ install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-report.service" /etc/s
 install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-report.timer"   /etc/systemd/system/
 install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-sync.timer"     /etc/systemd/system/
 install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-firewall.service" /etc/systemd/system/
+install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-analyze.service" /etc/systemd/system/
 stage_panel
 
 # --- optional interactive setup ----------------------------------------------
@@ -2187,8 +2197,8 @@ UNIT_ROLLBACK_DIR=""
 F2B_ROLLBACK_DIR=""
 cleanup_fail2ban_rs_stage
 cleanup_fail2ban_rs_rollback
-systemctl enable caddy-abuseguard-report.timer caddy-abuseguard-sync.timer >/dev/null 2>&1 || true
-systemctl restart caddy-abuseguard-report.timer caddy-abuseguard-sync.timer >/dev/null 2>&1 || true
+systemctl enable caddy-abuseguard-report.timer caddy-abuseguard-sync.timer caddy-abuseguard-analyze.service >/dev/null 2>&1 || true
+systemctl restart caddy-abuseguard-report.timer caddy-abuseguard-sync.timer caddy-abuseguard-analyze.service >/dev/null 2>&1 || true
 
 log "AbuseGuard 安装完成。"
 log "已启用 SSH 防护；Web、SSH 和手动封禁共用白名单，并按源 IP 拦截所有端口。"

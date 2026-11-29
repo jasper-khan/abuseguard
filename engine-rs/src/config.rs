@@ -1,5 +1,6 @@
 // config.rs — mirrors /etc/caddy-abuseguard/config.json.
 use crate::util::io_err;
+use std::collections::BTreeMap;
 use std::fs;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/caddy-abuseguard/config.json";
@@ -41,6 +42,61 @@ pub struct AbuseCfg {
 }
 
 #[derive(serde::Deserialize, Default, Debug, Clone)]
+pub struct SiteRuleOverrides {
+    #[serde(default)]
+    pub d2_pure_enabled: Option<bool>,
+    #[serde(default)]
+    pub d3_enabled: Option<bool>,
+    #[serde(default)]
+    pub d4_enabled: Option<bool>,
+    #[serde(default)]
+    pub d5_enabled: Option<bool>,
+}
+
+#[derive(serde::Deserialize, Debug, Clone)]
+pub struct AnalyzerCfg {
+    #[serde(default = "default_analyzer_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub access_log: String,
+    #[serde(default = "default_lru_capacity")]
+    pub lru_capacity: usize,
+    #[serde(default)]
+    pub d2_pure_enabled: bool,
+    #[serde(default)]
+    pub d3_enabled: bool,
+    #[serde(default)]
+    pub d4_enabled: bool,
+    #[serde(default)]
+    pub d5_enabled: bool,
+    #[serde(default)]
+    pub sites: BTreeMap<String, SiteRuleOverrides>,
+}
+
+fn default_analyzer_mode() -> String {
+    "shadow".to_string()
+}
+
+fn default_lru_capacity() -> usize {
+    16_384
+}
+
+impl Default for AnalyzerCfg {
+    fn default() -> Self {
+        Self {
+            mode: default_analyzer_mode(),
+            access_log: String::new(),
+            lru_capacity: default_lru_capacity(),
+            d2_pure_enabled: false,
+            d3_enabled: false,
+            d4_enabled: false,
+            d5_enabled: false,
+            sites: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(serde::Deserialize, Default, Debug, Clone)]
 pub struct Config {
     #[serde(default)]
     pub allowlist_file: String,
@@ -50,6 +106,8 @@ pub struct Config {
     pub intel: IntelCfg,
     #[serde(default)]
     pub abuseipdb: AbuseCfg,
+    #[serde(default)]
+    pub analyzer: AnalyzerCfg,
 }
 
 pub fn config_path() -> String {

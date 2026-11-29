@@ -321,8 +321,10 @@ if [ -n "${ABUSEGUARD_ENGINE_BIN:-}" ]; then
 		sleep() { :; }
 		act_sites <<< $'1\nexample.com\n1\n127.0.0.1:3000\n0' >/dev/null
 	)
-	cmp - "$caddy_sites/example.com.caddy" <<'CADDY'
+	expected_sid="s_$(printf '%s' 'example.com' | sha256sum | awk '{print substr($1, 1, 8)}')"
+	cmp - "$caddy_sites/example.com.caddy" <<CADDY
 example.com {
+	vars abuseguard_site_id $expected_sid
 	import abuseguard
 	reverse_proxy 127.0.0.1:3000
 }

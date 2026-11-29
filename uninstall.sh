@@ -443,13 +443,15 @@ run "nft delete table inet caddy_abuseguard >/dev/null 2>&1 || true" || exit 1
 remove_file /etc/systemd/system/caddy-abuseguard-policy.service
 remove_file /etc/systemd/system/caddy-abuseguard-firewall.service
 for u in caddy-abuseguard-report.timer caddy-abuseguard-report.service \
-         caddy-abuseguard-sync.timer caddy-abuseguard-sync.service; do
+         caddy-abuseguard-sync.timer caddy-abuseguard-sync.service \
+         caddy-abuseguard-analyze.service; do
 	run "systemctl disable --now $u >/dev/null 2>&1 || true"
 done
 remove_file /etc/systemd/system/caddy-abuseguard-report.service
 remove_file /etc/systemd/system/caddy-abuseguard-report.timer
 remove_file /etc/systemd/system/caddy-abuseguard-sync.service
 remove_file /etc/systemd/system/caddy-abuseguard-sync.timer
+remove_file /etc/systemd/system/caddy-abuseguard-analyze.service
 remove_file /etc/fail2ban/jail.d/caddy-abuseguard.local
 remove_file /etc/fail2ban/jail.d/zz-caddy-abuseguard-report.local
 remove_file "$POLICY_F2B"
@@ -473,10 +475,17 @@ if [ "$PROXY_MODE" = caddy ]; then
 elif [ "$PROXY_MODE" = nginx ]; then
 	if [ "$KEEP_SITES" = keep ]; then
 		# Sites and certificate material stay usable. Remove only the loopback
-		# self-test that belongs to the core installation.
+		# self-test that belongs to the core installation (and core HTTP defs
+		# when zero managed sites remain so nginx -t stays clean).
 		log "保留 Nginx 站点、证书、CF 凭据、续期定时器与部署钩子"
-		nginx_paths_remove "$NGINX_SELFTEST_CONF" \
-			|| warn "移除 Nginx 自检站点失败；其余配置未改动。"
+		if [ -n "$(nginx_managed_domains)" ]; then
+			nginx_paths_remove "$NGINX_SELFTEST_CONF" \
+				|| warn "移除 Nginx 自检站点失败；其余配置未改动。"
+		else
+			nginx_paths_remove "$NGINX_SELFTEST_CONF" "$NGINX_HTTP_CONF" "$NGINX_CF_TRUST_INCLUDE" \
+				"$NGINX_SNIPPETS_DIR/abuseguard-traps.conf" "$NGINX_SNIPPETS_DIR/abuseguard-trap-cgi.conf" \
+				|| warn "移除 Nginx 核心配置失败；其余配置未改动。"
+		fi
 	else
 		# Drop managed sites and the now-unused project HTTP config. Unrelated
 		# Nginx sites/conf.d files, Certbot lineages and renewal configs stay.
@@ -493,7 +502,8 @@ elif [ "$PROXY_MODE" = nginx ]; then
 		done
 		nginx_drop_domains="$(nginx_managed_domains | sort -u)"
 		if ! nginx_paths_remove "${nginx_site_paths[@]}" "$NGINX_HTTP_CONF" "$NGINX_SELFTEST_CONF" \
-			"$NGINX_CF_TRUST_INCLUDE" "$NGINX_LOGROTATE"; then
+			"$NGINX_CF_TRUST_INCLUDE" "$NGINX_SNIPPETS_DIR/abuseguard-traps.conf" \
+			"$NGINX_SNIPPETS_DIR/abuseguard-trap-cgi.conf" "$NGINX_LOGROTATE"; then
 			warn "Nginx 站点删除未能安全完成；已回滚并保留原配置。"
 			exit 1
 		fi

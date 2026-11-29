@@ -347,10 +347,21 @@ _nginx_render_site() {
 	fi
 }
 
+_nginx_site_id() {
+	local h=""
+	if command -v sha256sum >/dev/null 2>&1; then
+		h="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sha256sum | awk '{print substr($1, 1, 8)}')"
+	elif command -v openssl >/dev/null 2>&1; then
+		h="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | openssl dgst -sha256 | awk '{print substr($NF, 1, 8)}')"
+	fi
+	printf 's_%s' "$h"
+}
+
 # Retained for bootstrap, rollback and test fixtures that ship no engine.
 _nginx_render_site_shell() {
-	local domain="$1" upstream="$2" name sni_re
+	local domain="$1" upstream="$2" name site_id sni_re
 	name="$(_nginx_site_name "$domain")"
+	site_id="$(_nginx_site_id "$domain")"
 	printf 'server {\n'
 	printf '    listen 443 ssl http2;\n'
 	printf '    listen [::]:443 ssl http2;\n'
@@ -359,6 +370,7 @@ _nginx_render_site_shell() {
 	printf '    ssl_certificate_key "%s/live/%s/privkey.pem";\n' "$NGINX_LETSENCRYPT_DIR" "$name"
 	printf '    ssl_protocols TLSv1.2 TLSv1.3;\n'
 	printf '    include "%s";\n' "$NGINX_CF_TRUST_INCLUDE"
+	printf '    set $abuseguard_site_id "%s";\n' "$site_id"
 	printf '    access_log "%s" abuseguard_json;\n' "$NGINX_ACCESS_LOG"
 	printf '    client_max_body_size 0;\n'
 	printf '    # Caddy returns 404 for a Host it does not serve; the first site\n'
@@ -366,13 +378,16 @@ _nginx_render_site_shell() {
 	printf '    # instead of proxying them to this site upstream. RFC 6066 makes\n'
 	printf '    # SNI case-insensitive while $ssl_server_name keeps client case.\n'
 	printf '    if ($http_host = "") {\n'
+	printf '        set $abuseguard_bad_host "1";\n'
 	printf '        return 404;\n'
 	printf '    }\n'
 	printf '    if ($host != %s) {\n' "$domain"
+	printf '        set $abuseguard_bad_host "1";\n'
 	printf '        return 404;\n'
 	printf '    }\n'
 	sni_re="$(printf '%s' "$domain" | sed 's/\./\\./g')"
 	printf '    if ($ssl_server_name !~* ^%s$) {\n' "$sni_re"
+	printf '        set $abuseguard_bad_host "1";\n'
 	printf '        return 404;\n'
 	printf '    }\n'
 	printf '    location / {\n'
@@ -613,7 +628,7 @@ _nginx_cf_ranges() {
 }
 
 nginx_install_assets() {
-	local src="${1-}" fallback ranges cidr
+	local src="${1-}" fallback ranges cidr traps_inc trap_cgi_inc
 	if [ -z "$src" ] || [ ! -d "$src" ]; then
 		_nginx_err "用法：nginx_install_assets <源码根目录>"
 		return 2
@@ -629,7 +644,13 @@ nginx_install_assets() {
 		return 1
 	}
 
-	_nginx_write_file "$NGINX_HTTP_CONF" 0644 <<'EOF' || return 1
+	fallback="$src/assets/caddy/cloudflare-ips.fallback"
+	ranges="$(_nginx_cf_ranges "$fallback")"
+	traps_inc="${NGINX_TRAPS_INCLUDE:-$NGINX_SNIPPETS_DIR/abuseguard-traps.conf}"
+	trap_cgi_inc="${NGINX_TRAP_CGI_INCLUDE:-$NGINX_SNIPPETS_DIR/abuseguard-trap-cgi.conf}"
+
+	{
+		cat <<'EOF'
 # AbuseGuard HTTP-level config for Nginx (managed by AbuseGuard).
 # Reinstalling rewrites this file; do not put unrelated config here.
 
@@ -640,21 +661,69 @@ map $http_upgrade $abuseguard_connection_upgrade {
 
 # Only these request paths are tagged as probes. Caddy matches its probe
 # matcher case-insensitively, so this map must be case-insensitive too.
-# /phpmyadmin is intentionally excluded: legitimate deployments serve 200s under it.
+# /phpmyadmin and /cgi-bin are intentionally excluded by default so legitimate
+# deployments keep serving upstream responses unchanged on upgrade.
 map $uri $abuseguard_probe {
-    ~*^/(?:\.env|\.git|vendor/phpunit|cgi-bin)(?:/|$)  web-probe;
-    default                                            "";
+    ~*^/(?:\.env|\.git|vendor/phpunit)(?:/|$)  web-probe;
+    default                                    "";
 }
 
-# Privacy-trimmed JSON access log consumed by the unchanged fail2ban filters.
-# No URI, query, headers, body, host or forwarded identity is logged.
+# Candidate trap paths on passthrough sites (observation only); only sites that
+# explicitly include abuseguard-traps.conf / abuseguard-trap-cgi.conf emit
+# trap="confirmed_trap" via local 404 termination.
+map $uri $abuseguard_trap_candidate {
+    ~*^/(?:\.env|\.git|vendor/phpunit)(?:/|$)  candidate;
+    default                                    "";
+}
+
+map $abuseguard_trap_confirmed $abuseguard_trap {
+    confirmed_trap  confirmed_trap;
+    default         $abuseguard_trap_candidate;
+}
+
+map $request_method $abuseguard_method_class {
+    ~*^(?:GET|HEAD|OPTIONS|PROPFIND)$  safe;
+    default                            write;
+}
+
+map $status $abuseguard_status_class {
+    ~^2     2xx;
+    ~^3     3xx;
+    401     401;
+    403     403;
+    404     404;
+    429     429;
+    ~^4     4xx;
+    ~^5     5xx;
+    default other;
+}
+
+# Derived from the exact same effective CIDR list as set_real_ip_from below,
+# evaluating the real TCP peer ($realip_remote_addr) so spoofed headers cannot
+# forge source_kind.
+geo $realip_remote_addr $abuseguard_source_kind {
+    default direct;
+EOF
+		if [ -n "$ranges" ]; then
+			while IFS= read -r cidr; do
+				[ -n "$cidr" ] && printf '    %s trusted_proxy;\n' "$cidr"
+			done <<< "$ranges"
+		fi
+		cat <<'EOF'
+}
+
+# Privacy-trimmed JSON access log consumed by fail2ban filters and the
+# unprivileged behavior analyzer. No URI, query, headers, body, host or
+# forwarded identity is logged.
 log_format abuseguard_json escape=json
     '{"ts":$msec,"client_ip":"$remote_addr","proto":"$server_protocol",'
-    '"caddy_abuseguard_site":"protected","caddy_abuseguard_probe":"$abuseguard_probe"}';
+    '"caddy_abuseguard_site":"protected","caddy_abuseguard_probe":"$abuseguard_probe",'
+    '"site_id":"$abuseguard_site_id","source_kind":"$abuseguard_source_kind",'
+    '"trap":"$abuseguard_trap","bad_host":"$abuseguard_bad_host",'
+    '"method_class":"$abuseguard_method_class","status_class":"$abuseguard_status_class"}';
 EOF
+	} | _nginx_write_file "$NGINX_HTTP_CONF" 0644 || return 1
 
-	fallback="$src/assets/caddy/cloudflare-ips.fallback"
-	ranges="$(_nginx_cf_ranges "$fallback")"
 	{
 		printf '%s\n' "# AbuseGuard: trust CF-Connecting-IP only from validated Cloudflare edge ranges."
 		printf '%s\n' "# Generated by nginx_install_assets; do not add arbitrary sources here."
@@ -667,13 +736,35 @@ EOF
 		fi
 		printf 'real_ip_header CF-Connecting-IP;\n'
 		printf 'real_ip_recursive off;\n'
+		printf 'set $abuseguard_site_id "";\n'
+		printf 'set $abuseguard_bad_host "";\n'
+		printf 'set $abuseguard_trap_confirmed "";\n'
 	} | _nginx_write_file "$NGINX_CF_TRUST_INCLUDE" 0644 || return 1
+
+	_nginx_write_file "$traps_inc" 0644 <<'EOF' || return 1
+# Opt-in per-site local-terminating traps (never forwarded to upstream).
+location ~* ^/(?:\.env|\.git|vendor/phpunit)(?:/|$) {
+    set $abuseguard_trap_confirmed "confirmed_trap";
+    return 404;
+}
+EOF
+
+	_nginx_write_file "$trap_cgi_inc" 0644 <<'EOF' || return 1
+# Opt-in per-site /cgi-bin local-terminating trap (off by default to preserve real CGI sites).
+location ~* ^/cgi-bin(?:/|$) {
+    set $abuseguard_trap_confirmed "confirmed_trap";
+    return 404;
+}
+EOF
 
 	_nginx_write_file "$NGINX_SELFTEST_CONF" 0644 <<EOF || return 1
 # AbuseGuard loopback-only selftest (managed). Not reachable publicly.
 server {
     listen 127.0.0.1:$NGINX_SELFTEST_PORT;
     server_name _;
+    set \$abuseguard_site_id "";
+    set \$abuseguard_bad_host "";
+    set \$abuseguard_trap_confirmed "";
     access_log "$NGINX_ACCESS_LOG" abuseguard_json;
     location = / {
         default_type text/plain;

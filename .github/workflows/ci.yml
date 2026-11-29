@@ -131,6 +131,7 @@ jobs:
           sudo install -d /etc/caddy-abuseguard /var/lib/caddy-abuseguard /run/fail2ban
           # caddy.service is excluded: this job installs neither /usr/local/bin/caddy nor the caddy user.
           systemd-analyze verify \
+            assets/systemd/caddy-abuseguard-analyze.service \
             assets/systemd/caddy-abuseguard-firewall.service \
             assets/systemd/caddy-abuseguard-policy.service \
             assets/systemd/caddy-abuseguard-report.service \

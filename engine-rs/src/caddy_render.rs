@@ -40,7 +40,10 @@ fn render(site: &str, target: &str, tls: &str) -> Result<String, &'static str> {
         "cloudflare" => "\ttls {\n\t\tdns cloudflare {env.CF_API_TOKEN}\n\t}\n",
         _ => return Err("TLS must be auto or cloudflare"),
     };
-    Ok(format!("{site} {{\n\timport abuseguard\n{tls_block}\treverse_proxy {target}\n}}\n"))
+    let site_id = crate::util::site_id_for_domain(site);
+    Ok(format!(
+        "{site} {{\n\tvars abuseguard_site_id {site_id}\n\timport abuseguard\n{tls_block}\treverse_proxy {target}\n}}\n"
+    ))
 }
 
 pub fn run(args: &[String]) {
@@ -63,10 +66,11 @@ mod tests {
 
     #[test]
     fn renders_panel_site_with_both_tls_modes() {
+        let sid = crate::util::site_id_for_domain("example.com");
         assert_eq!(render("example.com", "127.0.0.1:3000", "auto").unwrap(),
-            "example.com {\n\timport abuseguard\n\treverse_proxy 127.0.0.1:3000\n}\n");
+            format!("example.com {{\n\tvars abuseguard_site_id {sid}\n\timport abuseguard\n\treverse_proxy 127.0.0.1:3000\n}}\n"));
         assert_eq!(render("example.com", "[2001:db8::1]:443", "cloudflare").unwrap(),
-            "example.com {\n\timport abuseguard\n\ttls {\n\t\tdns cloudflare {env.CF_API_TOKEN}\n\t}\n\treverse_proxy [2001:db8::1]:443\n}\n");
+            format!("example.com {{\n\tvars abuseguard_site_id {sid}\n\timport abuseguard\n\ttls {{\n\t\tdns cloudflare {{env.CF_API_TOKEN}}\n\t}}\n\treverse_proxy [2001:db8::1]:443\n}}\n"));
     }
 
     #[test]

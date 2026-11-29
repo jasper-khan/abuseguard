@@ -1,6 +1,7 @@
 // main.rs — CLI dispatch: enqueue | report send-auto | sync-intel |
 // allowlist-validate | allowlist-check | policy-apply | panel commands | version.
 mod allow;
+mod analyze;
 mod caddy_render;
 mod config;
 mod config_render;
@@ -37,6 +38,7 @@ fn main() {
     let rest: Vec<String> = args[2..].to_vec();
     match sub {
         "enqueue" => run_enqueue(&rest),
+        "analyze" => std::process::exit(analyze::run(&rest)),
         "report" => {
             if rest.first().map(|s| s.as_str()) == Some("send-auto") {
                 let c = must_config();
@@ -69,7 +71,7 @@ fn main() {
 }
 
 fn usage() {
-    logf("subcommands: enqueue | report send-auto | sync-intel | allowlist-validate (--entry <IP/CIDR> | --file <path>) | allowlist-check --ip <IP> | policy-apply (root, Linux) | status --json | tui [--panel <path>] | firewall-render | nginx-render | caddy-render | migrate-caddy-sites | config-transaction | install-inventory | ssh-admin | version");
+    logf("subcommands: enqueue | analyze [--once|--watch|--summary] | report send-auto | sync-intel | allowlist-validate (--entry <IP/CIDR> | --file <path>) | allowlist-check --ip <IP> | policy-apply (root, Linux) | status --json | tui [--panel <path>] | firewall-render | nginx-render | caddy-render | migrate-caddy-sites | config-transaction | install-inventory | ssh-admin | version");
 }
 
 fn must_config() -> config::Config {

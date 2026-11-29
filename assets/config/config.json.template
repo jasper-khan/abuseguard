@@ -17,5 +17,13 @@
     "report_key_file": "/etc/caddy-abuseguard/abuseipdb-report.key",
     "daily_report_cap": 1000,
     "dedupe_window": "15m"
+  },
+  "analyzer": {
+    "mode": "shadow",
+    "lru_capacity": 16384,
+    "d2_pure_enabled": false,
+    "d3_enabled": false,
+    "d4_enabled": false,
+    "d5_enabled": false
   }
 }

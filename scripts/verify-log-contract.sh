@@ -38,7 +38,9 @@ TMP="$(mktemp -d)"
 cleanup() {
 	[ -n "${CADDY_PID:-}" ] && kill "$CADDY_PID" 2>/dev/null || true
 	wait "${CADDY_PID:-}" 2>/dev/null || true
-	rm -f "$TMP/Caddyfile" "$TMP/caddy.out" "$TMP/legacy-any.conf"
+	[ -n "${UPSTREAM_PID:-}" ] && kill "$UPSTREAM_PID" 2>/dev/null || true
+	wait "${UPSTREAM_PID:-}" 2>/dev/null || true
+	rm -f "$TMP/Caddyfile" "$TMP/caddy.out" "$TMP/legacy-any.conf" "$TMP/upstream.py" "$TMP/upstream.jsonl"
 	rmdir "$TMP" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -47,12 +49,48 @@ trap cleanup EXIT
 install -d -m 0755 "$(dirname "$LOG")" 2>/dev/null || sudo install -d -m 0777 "$(dirname "$LOG")"
 : > "$LOG" 2>/dev/null || { sudo touch "$LOG"; sudo chmod 0666 "$LOG"; }
 
+UPSTREAM_PORT=18089
+TRAP_PORT=8081
+cat > "$TMP/upstream.py" <<'PY'
+import http.server, json, sys
+LOG = sys.argv[1]
+PORT = int(sys.argv[2])
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def _handle(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n:
+            self.rfile.read(n)
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"method": self.command, "path": self.path}) + "\n")
+        body = b"upstream ok"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    do_GET = _handle
+    do_POST = _handle
+    def log_message(self, *args):
+        pass
+http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+PY
+python3 -u "$TMP/upstream.py" "$TMP/upstream.jsonl" "$UPSTREAM_PORT" >/dev/null 2>&1 &
+UPSTREAM_PID=$!
+for _ in $(seq 1 50); do
+	curl -fsS --max-time 1 "http://127.0.0.1:$UPSTREAM_PORT/" >/dev/null 2>&1 && break
+	sleep 0.1
+done
+: > "$TMP/upstream.jsonl"
+
 # h2c so the HTTP/2 filter can be exercised over cleartext too.
+# Trust 127.0.0.2/32 (trusted loopback proxy) while 127.0.0.1 remains direct.
 cat > "$TMP/Caddyfile" <<CADDYFILE
 {
 	admin off
 	servers {
 		protocols h1 h2c
+		trusted_proxies static 127.0.0.2/32
+		trusted_proxies_strict
 	}
 }
 
@@ -60,8 +98,17 @@ import $SNIPPET
 
 http://127.0.0.1:$PORT {
 	bind 127.0.0.1
+	vars abuseguard_site_id s_11111111
 	import abuseguard
-	respond "contract test ok"
+	reverse_proxy 127.0.0.1:$UPSTREAM_PORT
+}
+
+http://127.0.0.1:$TRAP_PORT {
+	bind 127.0.0.1
+	vars abuseguard_site_id s_22222222
+	import abuseguard
+	import abuseguard_traps
+	reverse_proxy 127.0.0.1:$UPSTREAM_PORT
 }
 CADDYFILE
 
@@ -74,26 +121,52 @@ for _ in $(seq 1 50); do
 	curl -fsS --max-time 2 "http://127.0.0.1:$PORT/" >/dev/null 2>&1 && break
 	sleep 0.2
 done
+: > "$LOG"
+: > "$TMP/upstream.jsonl"
 
-# real traffic: normal 200 requests (including legitimate /phpmyadmin assets),
-# an HTTP/1.1 probe, and an HTTP/2 (h2c) probe
-curl -fsS --max-time 5 "http://127.0.0.1:$PORT/"     >/dev/null || fail "caddy did not serve (see $TMP/caddy.out)"
+# real traffic on Site 1 (existing passthrough site, no local trap opt-in):
+# 1) direct GET / and POST /submit (with sensitive query/header to verify zero privacy leak)
+curl -fsS --max-time 5 --interface 127.0.0.1 "http://127.0.0.1:$PORT/?token=QUERYSECRET" \
+	-H 'Authorization: Bearer HEADERSECRET' >/dev/null || fail "caddy did not serve direct GET (see $TMP/caddy.out)"
+curl -fsS --max-time 5 --interface 127.0.0.1 -X POST --data 'BODYSECRET=1' \
+	"http://127.0.0.1:$PORT/submit" >/dev/null || fail "caddy did not serve direct POST"
+# 2) trusted loopback proxy (127.0.0.2) forwarding a visitor IP -> source_kind=trusted_proxy
+curl -fsS --max-time 5 --interface 127.0.0.2 -H 'X-Forwarded-For: 203.0.113.55' \
+	"http://127.0.0.1:$PORT/" >/dev/null || fail "caddy did not serve trusted loopback proxy request"
+# 3) legitimate /phpmyadmin and /cgi-bin paths keep returning upstream 200 (not 404, not probe/trap)
 for pma_path in /phpmyadmin /phpmyadmin/index.php /phpmyadmin/js/app.js \
 	/phpmyadmin/themes/pmahomme/css/theme.css /phpmyadmin/favicon.ico; do
-	curl -fsS --max-time 5 "http://127.0.0.1:$PORT$pma_path" >/dev/null \
+	curl -fsS --max-time 5 --interface 127.0.0.1 "http://127.0.0.1:$PORT$pma_path" >/dev/null \
 		|| fail "legitimate phpMyAdmin h1 request failed: $pma_path"
 done
-curl -fsS --max-time 5 "http://127.0.0.1:$PORT/.env" >/dev/null || fail "probe request failed"
+cgi_code="$(curl -sS --max-time 5 --interface 127.0.0.1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/cgi-bin/app.cgi")"
+[ "$cgi_code" = 200 ] || fail "existing passthrough site /cgi-bin/app.cgi returned HTTP $cgi_code instead of upstream 200"
+grep -q '"/cgi-bin/app.cgi"' "$TMP/upstream.jsonl" || fail "passthrough /cgi-bin/app.cgi did not reach upstream"
+# 4) passthrough /.env on h1 and h2 -> still reaches upstream, tagged web-probe + trap=candidate (not confirmed_trap)
+curl -fsS --max-time 5 --interface 127.0.0.1 "http://127.0.0.1:$PORT/.env" >/dev/null || fail "passthrough h1 /.env failed"
 H2=1
-if curl -fsS --max-time 5 --http2-prior-knowledge "http://127.0.0.1:$PORT/.env" >/dev/null 2>&1; then
+if curl -fsS --max-time 5 --interface 127.0.0.1 --http2-prior-knowledge "http://127.0.0.1:$PORT/.env" >/dev/null 2>&1; then
 	for pma_path in /phpmyadmin /phpmyadmin/index.php /phpmyadmin/js/app.js \
 		/phpmyadmin/themes/pmahomme/css/theme.css /phpmyadmin/favicon.ico; do
-		curl -fsS --max-time 5 --http2-prior-knowledge "http://127.0.0.1:$PORT$pma_path" >/dev/null \
+		curl -fsS --max-time 5 --interface 127.0.0.1 --http2-prior-knowledge "http://127.0.0.1:$PORT$pma_path" >/dev/null \
 			|| fail "legitimate phpMyAdmin h2 request failed: $pma_path"
 	done
 else
 	H2=0
 fi
+
+# Site 2 (opted-in local-terminating traps via `import abuseguard_traps`):
+# /.env MUST return local 404 with upstream hit count == 0 and trap=confirmed_trap,
+# while /cgi-bin/app.cgi STILL reaches upstream 200 because cgi trap is opt-in separately.
+: > "$TMP/upstream.jsonl"
+trap_code="$(curl -sS --max-time 5 --interface 127.0.0.1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$TRAP_PORT/.env")"
+[ "$trap_code" = 404 ] || fail "opted-in trap site /.env returned HTTP $trap_code (expected local 404)"
+sleep 0.2
+[ ! -s "$TMP/upstream.jsonl" ] || fail "opted-in local trap /.env leaked to upstream: $(cat "$TMP/upstream.jsonl")"
+cgi2_code="$(curl -sS --max-time 5 --interface 127.0.0.1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$TRAP_PORT/cgi-bin/app.cgi")"
+[ "$cgi2_code" = 200 ] || fail "opted-in default trap site unexpectedly broke /cgi-bin (HTTP $cgi2_code)"
+[ "$(wc -l < "$TMP/upstream.jsonl")" -eq 1 ] || fail "expected exactly 1 upstream hit (/cgi-bin/app.cgi) on Site 2"
+
 sleep 1                     # let the log writer flush
 kill "$CADDY_PID" 2>/dev/null || true
 wait "$CADDY_PID" 2>/dev/null || true
@@ -101,12 +174,33 @@ CADDY_PID=""
 
 [ -s "$LOG" ] || fail "no access log was written to $LOG -- the snippet's log directive changed?"
 
-# assert the raw fields the filters depend on are still present
-grep -q '"client_ip"' "$LOG" || fail "log has no \"client_ip\" field -- Caddy renamed it; every filter would stop matching"
-grep -q '"proto"'     "$LOG" || fail "log has no \"proto\" field -- the probe-h1/h2 filters would stop matching"
-grep -q '"caddy_abuseguard_site":"protected"' "$LOG" || fail "our log_append tag is missing -- log_append semantics changed"
-grep -q '"caddy_abuseguard_probe":"web-probe"' "$LOG" || fail "the probe tag is missing -- the path matcher or log_append changed"
-ok "log fields present (client_ip, proto, abuseguard tags)"
+# Assert G2 privacy-trimmed fields, source_kind accuracy, and zero secret leaks.
+python3 - "$LOG" "$H2" <<'PY' || fail "Caddy G2 log schema/privacy verification failed"
+import json, sys
+log_path, h2 = sys.argv[1], int(sys.argv[2])
+raw = open(log_path, encoding="utf-8").read()
+for secret in ("QUERYSECRET", "HEADERSECRET", "BODYSECRET", "/.env", "/cgi-bin/app.cgi"):
+    assert secret not in raw, f"privacy leak in Caddy log: {secret}"
+rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+assert len(rows) >= 10, f"too few rows: {len(rows)}"
+for r in rows:
+    req = r.get("request", {})
+    assert "client_ip" in req and "proto" in req, f"missing request fields: {r}"
+    for forbidden in ("headers", "tls", "host", "remote_ip", "remote_port", "method", "uri"):
+        assert forbidden not in req, f"forbidden request field {forbidden} present"
+    assert "resp_headers" not in r and "user_id" not in r, "forbidden top-level field present"
+    assert r.get("caddy_abuseguard_site") == "protected"
+    assert isinstance(r.get("status"), int)
+    assert r.get("source_kind") in ("direct", "trusted_proxy"), f"bad source_kind: {r}"
+    assert r.get("method_class") in ("safe", "write"), f"bad method_class: {r}"
+assert any(r["request"]["client_ip"] == "203.0.113.55" and r["source_kind"] == "trusted_proxy" for r in rows), "trusted loopback proxy row missing"
+assert any(r["request"]["client_ip"] == "127.0.0.1" and r["source_kind"] == "direct" and r["method_class"] == "write" for r in rows), "direct write row missing"
+assert any(r.get("site_id") == "s_11111111" and r.get("trap") == "candidate" and r["status"] == 200 for r in rows), "passthrough candidate trap row missing"
+assert not any(r.get("site_id") == "s_11111111" and r.get("trap") == "confirmed_trap" for r in rows), "passthrough site must never emit confirmed_trap"
+confirmed = [r for r in rows if r.get("site_id") == "s_22222222" and r.get("trap") == "confirmed_trap"]
+assert len(confirmed) == 1 and confirmed[0]["status"] == 404, f"expected 1 confirmed_trap 404 on site 2, got {confirmed}"
+PY
+ok "log fields, source_kind (direct vs trusted loopback), local trap 404, CGI passthrough, and privacy checks hold"
 
 # now the authoritative check: the REAL filters against the REAL log.
 # Parse the full integer (never a greedy sed suffix) and fail if unparseable.
@@ -152,9 +246,10 @@ if [ "$legacy_n" -lt 7 ]; then
 fi
 ok "legacy broad filter would have matched $legacy_n line(s) (correctly rejected by exact-0 contract)"
 
-# Exactly 1 h1 /.env probe (and 1 h2 /.env probe when h2c works): proves the 5
-# legitimate 200 /phpmyadmin* requests per protocol are NOT tagged as probes.
-check_filter_exact caddy-abuseguard-probe-h1.conf 1
+# Exactly 2 h1 /.env probes (Site 1 passthrough + Site 2 local trap) and 1 h2
+# /.env probe: proves 10 legitimate 200 /phpmyadmin* and 2 /cgi-bin requests are
+# NOT tagged as probes.
+check_filter_exact caddy-abuseguard-probe-h1.conf 2
 if [ "$H2" = 1 ]; then
 	check_filter_exact caddy-abuseguard-probe-h2.conf 1
 else

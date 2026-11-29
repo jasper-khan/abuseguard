@@ -71,6 +71,7 @@ fn render_site(
         return Err("invalid Nginx site path");
     }
     let name = format!("abuseguard-{domain}");
+    let site_id = crate::util::site_id_for_domain(domain);
     let sni = domain.replace('.', r"\.");
     Ok(format!(
         r#"server {{
@@ -81,6 +82,7 @@ fn render_site(
     ssl_certificate_key "{letsencrypt}/live/{name}/privkey.pem";
     ssl_protocols TLSv1.2 TLSv1.3;
     include "{trust_include}";
+    set $abuseguard_site_id "{site_id}";
     access_log "{access_log}" abuseguard_json;
     client_max_body_size 0;
     # Caddy returns 404 for a Host it does not serve; the first site
@@ -88,12 +90,15 @@ fn render_site(
     # instead of proxying them to this site upstream. RFC 6066 makes
     # SNI case-insensitive while $ssl_server_name keeps client case.
     if ($http_host = "") {{
+        set $abuseguard_bad_host "1";
         return 404;
     }}
     if ($host != {domain}) {{
+        set $abuseguard_bad_host "1";
         return 404;
     }}
     if ($ssl_server_name !~* ^{sni}$) {{
+        set $abuseguard_bad_host "1";
         return 404;
     }}
     location / {{
@@ -213,6 +218,10 @@ mod tests {
         )
         .unwrap();
 
+        let site_id_line = format!(
+            "    set $abuseguard_site_id \"{}\";",
+            crate::util::site_id_for_domain("foo-bar.example.com")
+        );
         for expected in [
             "    listen 443 ssl http2;",
             "    listen [::]:443 ssl http2;",
@@ -220,8 +229,10 @@ mod tests {
             "    ssl_certificate \"/etc/letsencrypt fixture/live/abuseguard-foo-bar.example.com/fullchain.pem\";",
             "    ssl_certificate_key \"/etc/letsencrypt fixture/live/abuseguard-foo-bar.example.com/privkey.pem\";",
             "    include \"/etc/nginx/snippets/abuseguard-cloudflare.conf\";",
+            site_id_line.as_str(),
             "    access_log \"/var/log/nginx/abuseguard-access.json\" abuseguard_json;",
             "    if ($http_host = \"\") {",
+            "        set $abuseguard_bad_host \"1\";",
             "    if ($host != foo-bar.example.com) {",
             r"    if ($ssl_server_name !~* ^foo-bar\.example\.com$) {",
             "        proxy_pass http://127.0.0.1:3000;",
@@ -233,6 +244,7 @@ mod tests {
             assert!(rendered.lines().any(|line| line == expected), "{expected}");
         }
         assert_eq!(rendered.matches("return 404;").count(), 3);
+        assert_eq!(rendered.matches("set $abuseguard_bad_host \"1\";").count(), 3);
         assert!(rendered.ends_with("    }\n}\n"));
         assert!(!rendered.contains("listen 80"));
         assert!(!rendered.contains(" combined;"));

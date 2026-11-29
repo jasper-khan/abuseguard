@@ -5,16 +5,54 @@
 # then inside every site block you want protected, add:
 #     import abuseguard
 #
-# It tags requests so fail2ban can act on them, and writes a small,
-# privacy-trimmed access log that keeps only what fail2ban needs.
+# Sites that want local-terminating 404 traps (marking trap="confirmed_trap"
+# without forwarding to upstream) can explicitly opt in inside their site block:
+#     import abuseguard_traps      # /.env, /.git, /vendor/phpunit -> local 404
+#     import abuseguard_trap_cgi   # /cgi-bin -> local 404 (opt-in only)
+#
+# Existing sites keep `import abuseguard` unchanged so legitimate paths
+# (including /phpmyadmin and /cgi-bin) continue serving upstream responses.
 (abuseguard) {
-	# Tag every request to this site as "protected" (rate/intel jails read this).
+	# Tag every request to this site as "protected" (legacy/manual jails read this).
 	log_append caddy_abuseguard_site protected
 
-	# Tag scans for well-known sensitive paths as probes (probe jails read this).
-	# /phpmyadmin is intentionally excluded: legitimate deployments serve 200s under it.
-	@caddy_abuseguard_probe path /.env /.env/* /.git /.git/* /vendor/phpunit /vendor/phpunit/* /cgi-bin /cgi-bin/*
+	# Anonymous stable site identifier if the site block sets `vars abuseguard_site_id s_xxxxxxxx`.
+	@caddy_abuseguard_has_site_id vars_regexp {http.vars.abuseguard_site_id} ^s_[0-9a-f]{8}$
+	log_append @caddy_abuseguard_has_site_id site_id {http.vars.abuseguard_site_id}
+
+	# Derive source_kind from Caddy's own effective trusted_proxies evaluation so
+	# identity resolution and source classification never drift apart.
+	# Route through a placeholder var because bare `trusted_proxy` in log_append
+	# collides with Caddy's built-in boolean var key and serializes as `true`.
+	@caddy_abuseguard_trusted_proxy vars {http.vars.trusted_proxy} true
+	@caddy_abuseguard_direct vars {http.vars.trusted_proxy} false
+	vars @caddy_abuseguard_trusted_proxy abuseguard_source_kind trusted_proxy
+	vars @caddy_abuseguard_direct abuseguard_source_kind direct
+	log_append @caddy_abuseguard_trusted_proxy source_kind {http.vars.abuseguard_source_kind}
+	log_append @caddy_abuseguard_direct source_kind {http.vars.abuseguard_source_kind}
+
+	# Low-cardinality method class (never logs raw URI/method/headers).
+	@caddy_abuseguard_method_safe method GET HEAD OPTIONS PROPFIND
+	@caddy_abuseguard_method_write not method GET HEAD OPTIONS PROPFIND
+	log_append @caddy_abuseguard_method_safe method_class safe
+	log_append @caddy_abuseguard_method_write method_class write
+
+	# Legacy probe tag for existing caddy-probe-h1/h2 jails during G2 shadow.
+	# /phpmyadmin and /cgi-bin are excluded by default so legitimate deployments
+	# keep working unchanged on upgrade.
+	@caddy_abuseguard_probe path /.env /.env/* /.git /.git/* /vendor/phpunit /vendor/phpunit/*
 	log_append @caddy_abuseguard_probe caddy_abuseguard_probe web-probe
+
+	# Only paths locally terminated by (abuseguard_traps)/(abuseguard_trap_cgi)
+	# emit trap="confirmed_trap". Passthrough sites emit trap="candidate" for
+	# observation only (never triggering confirmed_trap rules).
+	@caddy_abuseguard_trap_confirmed vars {http.vars.abuseguard_trap} confirmed_trap
+	@caddy_abuseguard_trap_candidate {
+		path /.env /.env/* /.git /.git/* /vendor/phpunit /vendor/phpunit/*
+		not vars {http.vars.abuseguard_trap} confirmed_trap
+	}
+	log_append @caddy_abuseguard_trap_confirmed trap confirmed_trap
+	log_append @caddy_abuseguard_trap_candidate trap candidate
 
 	log caddy_abuseguard {
 		output file /var/log/caddy/abuseguard-access.json {
@@ -23,7 +61,7 @@
 			roll_keep 7
 			roll_keep_for 168h
 		}
-		# Keep client_ip + proto + the appended tags; drop everything else.
+		# Keep client_ip + proto + status + appended low-cardinality tags; drop everything else.
 		format filter {
 			wrap json
 			fields {
@@ -39,4 +77,18 @@
 			}
 		}
 	}
+}
+
+# Opt-in per-site local-terminating traps (never forwarded to upstream).
+(abuseguard_traps) {
+	@caddy_abuseguard_local_trap path /.env /.env/* /.git /.git/* /vendor/phpunit /vendor/phpunit/*
+	vars @caddy_abuseguard_local_trap abuseguard_trap confirmed_trap
+	respond @caddy_abuseguard_local_trap 404
+}
+
+# Opt-in per-site /cgi-bin local-terminating trap (off by default to preserve real CGI sites).
+(abuseguard_trap_cgi) {
+	@caddy_abuseguard_local_trap_cgi path /cgi-bin /cgi-bin/*
+	vars @caddy_abuseguard_local_trap_cgi abuseguard_trap confirmed_trap
+	respond @caddy_abuseguard_local_trap_cgi 404
 }

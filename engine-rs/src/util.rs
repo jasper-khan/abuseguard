@@ -5,6 +5,15 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+// site_id_for_domain returns a stable anonymous identifier (`s_<8hex>`) without
+// embedding the site hostname in access logs.
+pub fn site_id_for_domain(domain: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let lower = domain.trim().to_ascii_lowercase();
+    let sum = Sha256::digest(lower.as_bytes());
+    format!("s_{}", &hex::encode(sum)[..8])
+}
+
 // logf writes to stderr (captured by journald for the units).
 pub fn logf(msg: &str) {
     eprintln!("[abuseguard] {}", msg);
