@@ -58,6 +58,9 @@
 		output file /var/log/caddy/abuseguard-access.json {
 			mode 0640
 			roll_size 100MiB
+			# Keep rolled files uncompressed so the 1s --watch tailer can drain
+			# the rotated inode cleanly instead of losing unread lines to instant gzip.
+			roll_uncompressed
 			roll_keep 7
 			roll_keep_for 168h
 		}

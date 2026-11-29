@@ -39,7 +39,7 @@ const OFFENSE_RESET_MS: i64 = 30 * 86_400 * 1_000; // 30d
 const REPORT_COOLDOWN_MS: i64 = 600_000; // 10m
 const HOUR_MS: i64 = 3_600_000;
 
-pub const DEFAULT_SITE_ID: &str = "_default_";
+pub const UNATTRIBUTED_SITE_ID: &str = "_unattributed_";
 pub const HOST_SCOPE_SITE_ID: &str = "_host_";
 
 // --- fixed-size O(1) window primitives ---------------------------------------
@@ -298,7 +298,7 @@ impl CompactSiteId {
     fn from_str(site_id: &str) -> Self {
         let mut buf = [0u8; 16];
         let s = if site_id.is_empty() {
-            DEFAULT_SITE_ID
+            UNATTRIBUTED_SITE_ID
         } else {
             site_id
         };
@@ -578,11 +578,7 @@ pub fn parse_log_line(line: &str, log_inode: u64, line_offset: u64) -> Option<Pa
         _ => Proto::Other,
     };
 
-    let site_id = if raw.site_id.is_empty() {
-        DEFAULT_SITE_ID.to_string()
-    } else {
-        raw.site_id
-    };
+    let site_id = raw.site_id.trim().to_string();
     let source_kind = match raw.source_kind.as_str() {
         "direct" => SourceKind::Direct,
         "trusted_proxy" => SourceKind::TrustedProxy,
@@ -707,6 +703,10 @@ pub struct ActiveTrapWindow {
     pub trap_h2: Vec<i64>,
     #[serde(default)]
     pub bad_host: Vec<i64>,
+    #[serde(default)]
+    pub old_probe_h1: Vec<i64>,
+    #[serde(default)]
+    pub old_probe_h2: Vec<i64>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -754,16 +754,22 @@ impl Default for PersistedState {
 pub struct DecisionRecord {
     pub decision_id: String,
     pub mode: String,
-    pub action: String, // "shadow_ban" | "observe_only"
+    pub action: String, // "shadow_ban" | "observe_only" | "old_only_inferred"
     pub site_id: String,
     pub ip: String,
     pub rule: String,
-    pub tier: String, // "ag-web-short" | "ag-web-medium" | "ag-web-long"
+    pub tier: String, // "ag-web-short" | "ag-web-medium" | "ag-web-long" | "legacy-probe-90d"
     pub offense_count: u32,
     pub ts_ms: i64,
     pub sim_ban_until_ms: i64,
     pub hour_bucket: i64,
-    pub old_decision: String, // "web-probe" | "none"
+    /// Log-inferred legacy probe outcome ("inferred_web_probe" | "none"),
+    /// distinct from live fail2ban-rs jail enforcement.
+    pub old_decision: String,
+    /// Live fail2ban jail enforcement state when externally reconciled; None
+    /// during pure log-based Shadow analysis.
+    #[serde(default)]
+    pub old_jail_enforced: Option<bool>,
     pub truncated_by_old: bool,
     pub human_label: String, // "unknown" | "benign" | "malicious"
 }
@@ -794,12 +800,14 @@ pub struct PassStats {
     pub events_parsed: u64,
     pub skipped_source_trusted: u64,
     pub skipped_source_unknown: u64,
+    pub skipped_missing_site_id: u64,
     pub skipped_allowlisted: u64,
     pub suppressed_while_banned: u64,
     pub ambiguous_boundary_skips: u64,
     pub decisions_emitted: u64,
     pub decisions_deduped: u64,
     pub observe_only_emitted: u64,
+    pub old_only_inferred_emitted: u64,
     pub candidates_emitted: u64,
     pub candidates_deduped: u64,
 }
@@ -900,6 +908,12 @@ impl Analyzer {
                     for &ts in &win.bad_host {
                         st.bad_host.record(ts, WIN_600S_MS);
                     }
+                    for &ts in &win.old_probe_h1 {
+                        st.old_probe_h1.record(ts, WIN_600S_MS);
+                    }
+                    for &ts in &win.old_probe_h2 {
+                        st.old_probe_h2.record(ts, WIN_600S_MS);
+                    }
                 }
             }
         }
@@ -989,6 +1003,54 @@ impl Analyzer {
         self.lru.clear_windows_for_ip(ip);
     }
 
+    fn maybe_emit_old_only_inferred(
+        &mut self,
+        ev: &ParsedEvent,
+        ip_str: &str,
+        old_newly_triggered: bool,
+    ) -> Option<DecisionRecord> {
+        if !old_newly_triggered {
+            return None;
+        }
+        let site_label = if ev.site_id.is_empty() {
+            UNATTRIBUTED_SITE_ID
+        } else {
+            ev.site_id.as_str()
+        };
+        let decision_id = compute_decision_id(
+            site_label,
+            ip_str,
+            "old_web_probe",
+            ev.ts_ms,
+            ev.log_inode,
+            ev.line_offset,
+        );
+        if self.written_decisions.contains(&decision_id) || self.seen_set.contains(&decision_id) {
+            self.stats.decisions_deduped += 1;
+            self.record_seen_id(decision_id);
+            return None;
+        }
+        self.stats.old_only_inferred_emitted += 1;
+        self.record_seen_id(decision_id.clone());
+        Some(DecisionRecord {
+            decision_id,
+            mode: "shadow".to_string(),
+            action: "old_only_inferred".to_string(),
+            site_id: site_label.to_string(),
+            ip: ip_str.to_string(),
+            rule: "old_web_probe".to_string(),
+            tier: "legacy-probe-90d".to_string(),
+            offense_count: 1,
+            ts_ms: ev.ts_ms,
+            sim_ban_until_ms: ev.ts_ms + BAN_LONG_MS,
+            hour_bucket: ev.ts_ms / HOUR_MS,
+            old_decision: "inferred_web_probe".to_string(),
+            old_jail_enforced: None,
+            truncated_by_old: false,
+            human_label: "unknown".to_string(),
+        })
+    }
+
     pub fn process_event(
         &mut self,
         ev: &ParsedEvent,
@@ -1005,29 +1067,37 @@ impl Analyzer {
             return (None, None);
         }
 
-        // Track old probe jail timeline purely for Shadow comparison metadata.
+        // Track log-inferred legacy probe timeline purely for Shadow comparison metadata
+        // (distinct from live fail2ban-rs jail enforcement).
         let mut old_just_triggered = false;
+        let old_ledger_key = format!("{}|{}", HOST_SCOPE_SITE_ID, ip_str);
         if ev.old_probe {
             let old_key = StateKey {
                 site: CompactSiteId::from_str(HOST_SCOPE_SITE_ID),
                 ip: ev.ip,
             };
-            let st = self.lru.get_or_insert_mut(old_key);
-            match ev.proto {
-                Proto::H1 => {
-                    st.old_probe_h1.record(ev.ts_ms, WIN_600S_MS);
-                    if st.old_probe_h1.stats_in(ev.ts_ms, WIN_600S_MS).0 >= 5 {
-                        old_just_triggered = true;
+            let st_copy = {
+                let st = self.lru.get_or_insert_mut(old_key);
+                match ev.proto {
+                    Proto::H1 => {
+                        st.old_probe_h1.record(ev.ts_ms, WIN_600S_MS);
+                        if st.old_probe_h1.stats_in(ev.ts_ms, WIN_600S_MS).0 >= 5 {
+                            old_just_triggered = true;
+                            st.old_probe_h1.clear();
+                        }
                     }
-                }
-                Proto::H2 => {
-                    st.old_probe_h2.record(ev.ts_ms, WIN_600S_MS);
-                    if st.old_probe_h2.stats_in(ev.ts_ms, WIN_600S_MS).0 >= 5 {
-                        old_just_triggered = true;
+                    Proto::H2 => {
+                        st.old_probe_h2.record(ev.ts_ms, WIN_600S_MS);
+                        if st.old_probe_h2.stats_in(ev.ts_ms, WIN_600S_MS).0 >= 5 {
+                            old_just_triggered = true;
+                            st.old_probe_h2.clear();
+                        }
                     }
+                    Proto::Other => {}
                 }
-                Proto::Other => {}
-            }
+                *st
+            };
+            self.sync_active_window(&old_ledger_key, &st_copy);
         }
         let prior_old_ban = self
             .state
@@ -1036,33 +1106,53 @@ impl Analyzer {
             .copied()
             .unwrap_or(0);
         let truncated_by_old = prior_old_ban > ev.ts_ms;
-        if old_just_triggered && prior_old_ban <= ev.ts_ms {
+        let old_newly_triggered = old_just_triggered && prior_old_ban <= ev.ts_ms;
+        if old_newly_triggered {
             self.state
                 .old_ban_until_ms
                 .insert(ip_str.clone(), ev.ts_ms + BAN_LONG_MS);
         }
         let old_decision = if old_just_triggered || truncated_by_old {
-            "web-probe"
+            "inferred_web_probe"
         } else {
             "none"
         };
 
-        // Only direct connections are eligible for decisions and report candidates.
+        // Only direct connections are eligible for new-rule decisions and report candidates.
         match ev.source_kind {
             SourceKind::Direct => {}
             SourceKind::TrustedProxy => {
                 self.stats.skipped_source_trusted += 1;
-                return (None, None);
+                return (
+                    self.maybe_emit_old_only_inferred(ev, &ip_str, old_newly_triggered),
+                    None,
+                );
             }
             SourceKind::Unknown => {
                 self.stats.skipped_source_unknown += 1;
-                return (None, None);
+                return (
+                    self.maybe_emit_old_only_inferred(ev, &ip_str, old_newly_triggered),
+                    None,
+                );
             }
         }
 
         let class = classify_event(ev);
         if class == EventClass::Neutral {
-            return (None, None);
+            return (
+                self.maybe_emit_old_only_inferred(ev, &ip_str, old_newly_triggered),
+                None,
+            );
+        }
+
+        // Unattributed records (missing site_id) skip all per-site rules (D1-D4)
+        // so upgraded/legacy sites can never cross-contaminate one another.
+        if class != EventClass::BadHost && ev.site_id.is_empty() {
+            self.stats.skipped_missing_site_id += 1;
+            return (
+                self.maybe_emit_old_only_inferred(ev, &ip_str, old_newly_triggered),
+                None,
+            );
         }
 
         let scope_site = if class == EventClass::BadHost {
@@ -1122,7 +1212,12 @@ impl Analyzer {
         let matched_rule = self.evaluate_rules(state_key, class, ev.proto, ev.ts_ms);
         let rule = match matched_rule {
             Some(r) => r,
-            None => return (None, None),
+            None => {
+                return (
+                    self.maybe_emit_old_only_inferred(ev, &ip_str, old_newly_triggered),
+                    None,
+                )
+            }
         };
 
         let hour_bucket = ev.ts_ms / HOUR_MS;
@@ -1130,7 +1225,10 @@ impl Analyzer {
         if !enabled {
             let obs_key = format!("{}|{}|{}|{}", scope_site, ip_str, rule.as_str(), hour_bucket);
             if !self.record_observe_key(obs_key) {
-                return (None, None);
+                return (
+                    self.maybe_emit_old_only_inferred(ev, &ip_str, old_newly_triggered),
+                    None,
+                );
             }
             let decision_id = compute_decision_id(
                 scope_site,
@@ -1154,6 +1252,7 @@ impl Analyzer {
                 sim_ban_until_ms: 0,
                 hour_bucket,
                 old_decision: old_decision.to_string(),
+                old_jail_enforced: None,
                 truncated_by_old,
                 human_label: "unknown".to_string(),
             };
@@ -1179,10 +1278,12 @@ impl Analyzer {
         entry.sim_ban_until_ms = sim_ban_until_ms;
 
         // Clear all unfinished windows for this key immediately upon ban trigger.
-        self.state.active_windows.remove(&ledger_key);
-        self.lru
-            .get_or_insert_mut(state_key)
-            .clear_detection_windows();
+        let cleared_st = {
+            let st = self.lru.get_or_insert_mut(state_key);
+            st.clear_detection_windows();
+            *st
+        };
+        self.sync_active_window(&ledger_key, &cleared_st);
 
         let decision_id = compute_decision_id(
             scope_site,
@@ -1213,6 +1314,7 @@ impl Analyzer {
                 sim_ban_until_ms,
                 hour_bucket,
                 old_decision: old_decision.to_string(),
+                old_jail_enforced: None,
                 truncated_by_old,
                 human_label: "unknown".to_string(),
             })
@@ -1401,8 +1503,15 @@ impl Analyzer {
             trap_h1: st.trap_h1.ts[..(st.trap_h1.len as usize)].to_vec(),
             trap_h2: st.trap_h2.ts[..(st.trap_h2.len as usize)].to_vec(),
             bad_host: st.bad_host.ts[..(st.bad_host.len as usize)].to_vec(),
+            old_probe_h1: st.old_probe_h1.ts[..(st.old_probe_h1.len as usize)].to_vec(),
+            old_probe_h2: st.old_probe_h2.ts[..(st.old_probe_h2.len as usize)].to_vec(),
         };
-        if win.trap_h1.is_empty() && win.trap_h2.is_empty() && win.bad_host.is_empty() {
+        if win.trap_h1.is_empty()
+            && win.trap_h2.is_empty()
+            && win.bad_host.is_empty()
+            && win.old_probe_h1.is_empty()
+            && win.old_probe_h2.is_empty()
+        {
             self.state.active_windows.remove(ledger_key);
             return;
         }
@@ -1435,7 +1544,13 @@ impl Analyzer {
             w.trap_h1.retain(|&t| t > cutoff);
             w.trap_h2.retain(|&t| t > cutoff);
             w.bad_host.retain(|&t| t > cutoff);
-            !(w.trap_h1.is_empty() && w.trap_h2.is_empty() && w.bad_host.is_empty())
+            w.old_probe_h1.retain(|&t| t > cutoff);
+            w.old_probe_h2.retain(|&t| t > cutoff);
+            !(w.trap_h1.is_empty()
+                && w.trap_h2.is_empty()
+                && w.bad_host.is_empty()
+                && w.old_probe_h1.is_empty()
+                && w.old_probe_h2.is_empty())
         });
     }
 }
@@ -1591,6 +1706,35 @@ fn consume_file_from_offset(
     Ok(offset)
 }
 
+/// Locates the rotated sibling file that holds `prev_inode`, supporting both
+/// Nginx logrotate (`<log>.1`) and Caddy timestamped roll files.
+fn find_rotated_prev_inode(log_path: &str, prev_inode: u64, prev_offset: u64) -> Option<String> {
+    if prev_inode == 0 {
+        return None;
+    }
+    let dot_one = format!("{}.1", log_path);
+    if let Ok(m) = fs::metadata(&dot_one) {
+        if file_inode(&m) == prev_inode && m.len() > prev_offset {
+            return Some(dot_one);
+        }
+    }
+    let p = Path::new(log_path);
+    let dir = p.parent()?;
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let ep = entry.path();
+        if ep == p {
+            continue;
+        }
+        if let Ok(m) = entry.metadata() {
+            if m.is_file() && file_inode(&m) == prev_inode && m.len() > prev_offset {
+                return Some(ep.to_string_lossy().to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Runs one rotation-safe incremental pass over the access log and atomically
 /// saves analyzer-state.json.
 pub fn run_once(cfg: &AnalyzerCfg, paths: &AnalyzePaths) -> Result<PassStats, String> {
@@ -1624,23 +1768,20 @@ pub fn run_once(cfg: &AnalyzerCfg, paths: &AnalyzePaths) -> Result<PassStats, St
     let prev_offset = analyzer.state.cursor.offset;
     let mut last_ts_ms: i64 = 0;
 
-    // Detect logrotate rename: if the previous inode now lives at `<log>.1`,
-    // drain its unread tail first so zero lines are lost across rotation.
+    // Drain any unread tail of the rotated previous inode before switching to the new file.
     let rotated = prev_inode != 0 && cur_inode != 0 && cur_inode != prev_inode;
     if rotated {
-        let rotated_path = format!("{}.1", paths.log_path);
-        if let Ok(rmeta) = fs::metadata(&rotated_path) {
-            if file_inode(&rmeta) == prev_inode && rmeta.len() > prev_offset {
-                let _ = consume_file_from_offset(
-                    &mut analyzer,
-                    &rotated_path,
-                    prev_inode,
-                    prev_offset,
-                    &paths.decisions_path,
-                    &paths.candidates_path,
-                    &mut last_ts_ms,
-                )?;
-            }
+        if let Some(rotated_path) = find_rotated_prev_inode(&paths.log_path, prev_inode, prev_offset)
+        {
+            let _ = consume_file_from_offset(
+                &mut analyzer,
+                &rotated_path,
+                prev_inode,
+                prev_offset,
+                &paths.decisions_path,
+                &paths.candidates_path,
+                &mut last_ts_ms,
+            )?;
         }
     }
 
@@ -1680,6 +1821,7 @@ pub struct SummaryRow {
     pub candidates: u64,
     pub shadow_bans: u64,
     pub observe_only: u64,
+    pub old_only_inferred: u64,
     pub confirmed_benign: u64,
     pub confirmed_malicious: u64,
     pub unknown_label: u64,
@@ -1732,10 +1874,10 @@ pub fn build_shadow_summary(
                 ..SummaryRow::default()
             });
         row.candidates += 1;
-        if rec.action == "shadow_ban" {
-            row.shadow_bans += 1;
-        } else {
-            row.observe_only += 1;
+        match rec.action.as_str() {
+            "shadow_ban" => row.shadow_bans += 1,
+            "old_only_inferred" => row.old_only_inferred += 1,
+            _ => row.observe_only += 1,
         }
         if rec.truncated_by_old {
             row.truncated_by_old += 1;
@@ -1891,15 +2033,17 @@ pub fn run(args: &[String]) -> i32 {
                     println!("No shadow candidates recorded yet (0 candidates is not false-positive evidence).");
                 } else {
                     println!(
-                        "{:<14} {:<8} {:>10} {:>8} {:>8} {:>8} {:>8} {:>10}",
-                        "site_id", "rule", "candidates", "benign", "malicious", "unknown", "trunc_old", "evidenced"
+                        "{:<15} {:<14} {:>10} {:>8} {:>9} {:>8} {:>9} {:>8} {:>9} {:>9}",
+                        "site_id", "rule", "candidates", "new_ban", "old_only", "benign", "malicious", "unknown", "trunc_old", "evidenced"
                     );
                     for r in &rows {
                         println!(
-                            "{:<14} {:<8} {:>10} {:>8} {:>8} {:>8} {:>8} {:>10}",
+                            "{:<15} {:<14} {:>10} {:>8} {:>9} {:>8} {:>9} {:>8} {:>9} {:>9}",
                             r.site_id,
                             r.rule,
                             r.candidates,
+                            r.shadow_bans,
+                            r.old_only_inferred,
                             r.confirmed_benign,
                             r.confirmed_malicious,
                             r.unknown_label,
@@ -1930,12 +2074,14 @@ pub fn run(args: &[String]) -> i32 {
             Ok(st) => {
                 if json_out {
                     println!(
-                        "{{\"lines_read\":{},\"events_parsed\":{},\"decisions\":{},\"observe_only\":{},\"candidates\":{},\"ambiguous_skips\":{}}}",
+                        "{{\"lines_read\":{},\"events_parsed\":{},\"decisions\":{},\"observe_only\":{},\"old_only_inferred\":{},\"candidates\":{},\"skipped_missing_site_id\":{},\"ambiguous_skips\":{}}}",
                         st.lines_read,
                         st.events_parsed,
                         st.decisions_emitted,
                         st.observe_only_emitted,
+                        st.old_only_inferred_emitted,
                         st.candidates_emitted,
+                        st.skipped_missing_site_id,
                         st.ambiguous_boundary_skips
                     );
                 }
@@ -1986,27 +2132,28 @@ fn watch_tick(
     } else if let Some(a) = live.as_mut() {
         a.allowlist = Some(allowlist);
     }
-    let analyzer = live.as_mut().unwrap();
+    let tick_result = (|| -> Result<(), String> {
+        let analyzer = live.as_mut().unwrap();
 
-    let meta = match fs::metadata(&paths.log_path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("stat log {}: {}", paths.log_path, e)),
-    };
-    let cur_inode = file_inode(&meta);
-    let cur_len = meta.len();
-    let prev_inode = analyzer.state.cursor.inode;
-    let prev_offset = analyzer.state.cursor.offset;
-    let rotated = prev_inode != 0 && cur_inode != 0 && cur_inode != prev_inode;
-    if !rotated && cur_len == prev_offset {
-        return Ok(());
-    }
+        let meta = match fs::metadata(&paths.log_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("stat log {}: {}", paths.log_path, e)),
+        };
+        let cur_inode = file_inode(&meta);
+        let cur_len = meta.len();
+        let prev_inode = analyzer.state.cursor.inode;
+        let prev_offset = analyzer.state.cursor.offset;
+        let rotated = prev_inode != 0 && cur_inode != 0 && cur_inode != prev_inode;
+        if !rotated && cur_len == prev_offset {
+            return Ok(());
+        }
 
-    let mut last_ts_ms: i64 = 0;
-    if rotated {
-        let rotated_path = format!("{}.1", paths.log_path);
-        if let Ok(rmeta) = fs::metadata(&rotated_path) {
-            if file_inode(&rmeta) == prev_inode && rmeta.len() > prev_offset {
+        let mut last_ts_ms: i64 = 0;
+        if rotated {
+            if let Some(rotated_path) =
+                find_rotated_prev_inode(&paths.log_path, prev_inode, prev_offset)
+            {
                 let _ = consume_file_from_offset(
                     analyzer,
                     &rotated_path,
@@ -2018,32 +2165,40 @@ fn watch_tick(
                 )?;
             }
         }
-    }
-    let start_offset = if rotated || cur_len < prev_offset {
-        0
-    } else {
-        prev_offset
-    };
-    let new_offset = consume_file_from_offset(
-        analyzer,
-        &paths.log_path,
-        cur_inode,
-        start_offset,
-        &paths.decisions_path,
-        &paths.candidates_path,
-        &mut last_ts_ms,
-    )?;
-    if new_offset != prev_offset || cur_inode != prev_inode {
-        analyzer.state.cursor = LogCursor {
-            inode: cur_inode,
-            offset: new_offset,
+        let start_offset = if rotated || cur_len < prev_offset {
+            0
+        } else {
+            prev_offset
         };
-        if last_ts_ms > 0 {
-            analyzer.prune_expired_ledger(last_ts_ms);
+        let new_offset = consume_file_from_offset(
+            analyzer,
+            &paths.log_path,
+            cur_inode,
+            start_offset,
+            &paths.decisions_path,
+            &paths.candidates_path,
+            &mut last_ts_ms,
+        )?;
+        if new_offset != prev_offset || cur_inode != prev_inode {
+            analyzer.state.cursor = LogCursor {
+                inode: cur_inode,
+                offset: new_offset,
+            };
+            if last_ts_ms > 0 {
+                analyzer.prune_expired_ledger(last_ts_ms);
+            }
+            save_json(&paths.state_path, &analyzer.state, 0o640)?;
         }
-        save_json(&paths.state_path, &analyzer.state, 0o640)?;
+        Ok(())
+    })();
+
+    // Roll back tainted in-memory state on any I/O failure so the next tick
+    // reloads the last committed analyzer-state.json + hydrates written IDs
+    // instead of suppressing retried events via uncommitted sim_ban_until.
+    if tick_result.is_err() {
+        *live = None;
     }
-    Ok(())
+    tick_result
 }
 
 #[cfg(test)]
@@ -3048,7 +3203,9 @@ mod tests {
         assert_eq!(ev.source_kind, SourceKind::Unknown);
         assert_eq!(ev.trap, TrapKind::None);
 
-        // Candidate trap on passthrough site never fires D1a even after 5 hits.
+        // Candidate trap on passthrough site never fires D1a (0 shadow_ban, 0 report
+        // candidates), while logging 1 old_only_inferred comparison record because
+        // the same 5 hits carry legacy caddy_abuseguard_probe="web-probe".
         let cand_line = r#"{"ts":1700000001.0,"client_ip":"198.51.100.89","proto":"HTTP/1.1","caddy_abuseguard_site":"protected","caddy_abuseguard_probe":"web-probe","site_id":"s_aaaaaaaa","source_kind":"direct","trap":"candidate","bad_host":"","method_class":"safe","status_class":"2xx"}"#;
         let mut evs = Vec::new();
         for i in 0..5u64 {
@@ -3057,8 +3214,13 @@ mod tests {
             evs.push(e);
         }
         let (_, decs, cands) = run_stream(base_cfg(), Some(allow_with("")), &evs);
-        assert!(decs.is_empty());
-        assert!(cands.is_empty());
+        assert!(shadow_bans(&decs).is_empty(), "candidate trap must never trigger shadow_ban");
+        assert!(cands.is_empty(), "candidate trap must never trigger report candidate");
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0].action, "old_only_inferred");
+        assert_eq!(decs[0].rule, "old_web_probe");
+        assert_eq!(decs[0].old_decision, "inferred_web_probe");
+        assert_eq!(decs[0].old_jail_enforced, None);
 
         // Corrupt allowlist pauses run_once without advancing cursor or emitting decisions.
         let dir = TempDir::new("analyze-bad-allow");
@@ -3210,6 +3372,184 @@ mod tests {
         // Once banned, in-flight window for this key must be cleared in persisted state.
         let persisted = load_state(&paths.state_path).unwrap();
         assert!(!persisted.active_windows.contains_key("s_44444444|198.51.100.99"));
+    }
+
+    #[test]
+    fn missing_site_id_skips_per_site_rules_and_keeps_d5_host_rule() {
+        // Two upgraded/legacy streams lacking site_id must NEVER merge into a shared
+        // `_default_` bucket and must skip per-site rules (D1-D4).
+        let unattributed_traps: Vec<ParsedEvent> = (0..5i64)
+            .map(|i| {
+                mk_ev(
+                    T0 + i * 1_000,
+                    "198.51.100.120",
+                    Proto::H1,
+                    "", // missing site_id
+                    SourceKind::Direct,
+                    TrapKind::Confirmed,
+                    false,
+                    MethodClass::Safe,
+                    StatusClass::S404,
+                    (i as u64) * 100,
+                )
+            })
+            .collect();
+        let (a, decs, cands) = run_stream(base_cfg(), Some(allow_with("")), &unattributed_traps);
+        assert!(shadow_bans(&decs).is_empty(), "missing site_id must skip D1a");
+        assert!(cands.is_empty());
+        assert_eq!(a.stats.skipped_missing_site_id, 5);
+
+        // Host-scoped D5 (bad_host) legitimately has no site_id and still triggers when enabled.
+        let mut cfg_d5 = base_cfg();
+        cfg_d5.d5_enabled = true;
+        let bad_hosts: Vec<ParsedEvent> = (0..8i64)
+            .map(|i| {
+                mk_ev(
+                    T0 + i * 2_000,
+                    "198.51.100.121",
+                    Proto::H1,
+                    "",
+                    SourceKind::Direct,
+                    TrapKind::None,
+                    true,
+                    MethodClass::Safe,
+                    StatusClass::S404,
+                    (i as u64) * 100,
+                )
+            })
+            .collect();
+        let (_, decs_d5, _) = run_stream(cfg_d5, Some(allow_with("")), &bad_hosts);
+        assert_eq!(shadow_bans(&decs_d5).len(), 1);
+        assert_eq!(shadow_bans(&decs_d5)[0].rule, "d5");
+        assert_eq!(shadow_bans(&decs_d5)[0].site_id, HOST_SCOPE_SITE_ID);
+    }
+
+    #[test]
+    fn old_only_inferred_recorded_in_shadow_summary_distinct_from_live_jail() {
+        let dir = TempDir::new("analyze-old-only");
+        let decs_p = dir.join("decisions.jsonl");
+        let labels_p = dir.join("labels.jsonl");
+
+        // Stream A: direct passthrough site with 5x old web-probe (trap="candidate") -> old_only_inferred
+        // Stream B: trusted_proxy with 5x old web-probe -> old_only_inferred (new rules intentionally skip)
+        let mut events = Vec::new();
+        for i in 0..5i64 {
+            let mut e1 = mk_ev(
+                T0 + i * 1_000,
+                "198.51.100.130",
+                Proto::H1,
+                "s_11111111",
+                SourceKind::Direct,
+                TrapKind::Candidate,
+                false,
+                MethodClass::Safe,
+                StatusClass::S2xx,
+                (i as u64) * 100,
+            );
+            e1.old_probe = true;
+            events.push(e1);
+
+            let mut e2 = mk_ev(
+                T0 + 10_000 + i * 1_000,
+                "198.51.100.131",
+                Proto::H2,
+                "s_22222222",
+                SourceKind::TrustedProxy,
+                TrapKind::Confirmed,
+                false,
+                MethodClass::Safe,
+                StatusClass::S404,
+                1_000 + (i as u64) * 100,
+            );
+            e2.old_probe = true;
+            events.push(e2);
+        }
+        let (a, decs, cands) = run_stream(base_cfg(), Some(allow_with("")), &events);
+        assert!(shadow_bans(&decs).is_empty());
+        assert!(cands.is_empty());
+        assert_eq!(a.stats.old_only_inferred_emitted, 2);
+        assert_eq!(decs.len(), 2);
+        for d in &decs {
+            assert_eq!(d.action, "old_only_inferred");
+            assert_eq!(d.rule, "old_web_probe");
+            assert_eq!(d.old_decision, "inferred_web_probe");
+            assert_eq!(d.old_jail_enforced, None);
+            append_jsonl(decs_p.to_str().unwrap(), d).unwrap();
+        }
+
+        let rows = build_shadow_summary(decs_p.to_str().unwrap(), labels_p.to_str().unwrap()).unwrap();
+        assert_eq!(rows.len(), 2);
+        for site in ["s_11111111", "s_22222222"] {
+            let r = rows
+                .iter()
+                .find(|r| r.site_id == site && r.rule == "old_web_probe")
+                .unwrap();
+            assert_eq!(r.candidates, 1);
+            assert_eq!(r.shadow_bans, 0);
+            assert_eq!(r.old_only_inferred, 1);
+            assert_eq!(r.unknown_label, 1);
+            assert!(!r.has_review_evidence);
+        }
+    }
+
+    #[test]
+    fn watch_tick_rolls_back_tainted_memory_on_write_failure_and_recovers_candidate() {
+        let dir = TempDir::new("analyze-watch-recover");
+        let log = dir.join("access.json");
+        let state = dir.join("analyzer-state.json");
+        let decs = dir.join("decisions.jsonl");
+        let cands = dir.join("report-candidates.jsonl");
+        let allow = dir.join("whitelist");
+        fs::write(&allow, "").unwrap();
+
+        let mut content = String::new();
+        for i in 0..5 {
+            content.push_str(&format!(
+                "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.140\",\"proto\":\"HTTP/2.0\",\"caddy_abuseguard_site\":\"protected\",\"caddy_abuseguard_probe\":\"web-probe\",\"site_id\":\"s_55555555\",\"source_kind\":\"direct\",\"trap\":\"confirmed_trap\",\"bad_host\":\"\",\"method_class\":\"safe\",\"status_class\":\"404\"}}\n",
+                1_700_000_000.0 + i as f64
+            ));
+        }
+        fs::write(&log, &content).unwrap();
+
+        let paths = AnalyzePaths {
+            log_path: log.to_string_lossy().to_string(),
+            state_path: state.to_string_lossy().to_string(),
+            decisions_path: decs.to_string_lossy().to_string(),
+            candidates_path: cands.to_string_lossy().to_string(),
+            labels_path: dir.join("labels.jsonl").to_string_lossy().to_string(),
+            lock_path: dir.join(".analyze.lock").to_string_lossy().to_string(),
+            allowlist_path: allow.to_string_lossy().to_string(),
+        };
+
+        // Inject a write failure specifically on report-candidates.jsonl AFTER
+        // decisions.jsonl succeeds, by placing a directory at the candidate path.
+        fs::create_dir(&cands).unwrap();
+        let mut live: Option<Analyzer> = None;
+        assert!(
+            watch_tick(&base_cfg(), &paths, &mut live).is_err(),
+            "watch_tick must fail when candidates_path cannot be appended"
+        );
+        assert!(
+            live.is_none(),
+            "tainted in-memory analyzer state must be discarded on write failure"
+        );
+        assert_eq!(fs::read_to_string(&decs).unwrap().lines().count(), 1);
+        assert!(!state.exists(), "cursor state must not advance on failed tick");
+
+        // Clear the write fault and retry on the SAME persistent watch loop variable.
+        fs::remove_dir(&cands).unwrap();
+        watch_tick(&base_cfg(), &paths, &mut live).unwrap();
+        assert!(live.is_some());
+        assert_eq!(
+            fs::read_to_string(&decs).unwrap().lines().count(),
+            1,
+            "retried tick must not duplicate decision"
+        );
+        assert_eq!(
+            fs::read_to_string(&cands).unwrap().lines().count(),
+            1,
+            "retried tick must recover the missing report candidate"
+        );
     }
 }
 

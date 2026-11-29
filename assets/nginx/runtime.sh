@@ -628,7 +628,7 @@ _nginx_cf_ranges() {
 }
 
 nginx_install_assets() {
-	local src="${1-}" fallback ranges cidr traps_inc trap_cgi_inc
+	local src="${1-}" fallback ranges cidr traps_inc trap_cgi_inc existing_dom existing_sid
 	if [ -z "$src" ] || [ ! -d "$src" ]; then
 		_nginx_err "用法：nginx_install_assets <源码根目录>"
 		return 2
@@ -698,6 +698,25 @@ map $status $abuseguard_status_class {
     default other;
 }
 
+# Fallback site_id map for existing unmodified G1 Nginx sites so upgrading
+# attributes each managed site to its own stable anonymous ID without
+# rewriting existing site files.
+map $server_name $abuseguard_site_id_fallback {
+    default "";
+EOF
+		while IFS=$'\t' read -r existing_dom _; do
+			[ -n "$existing_dom" ] || continue
+			existing_sid="$(_nginx_site_id "$existing_dom")"
+			printf '    %s %s;\n' "$existing_dom" "$existing_sid"
+		done < <(nginx_sites_lines)
+		cat <<'EOF'
+}
+
+map $abuseguard_site_id $abuseguard_effective_site_id {
+    ""      $abuseguard_site_id_fallback;
+    default $abuseguard_site_id;
+}
+
 # Derived from the exact same effective CIDR list as set_real_ip_from below,
 # evaluating the real TCP peer ($realip_remote_addr) so spoofed headers cannot
 # forge source_kind.
@@ -718,7 +737,7 @@ EOF
 log_format abuseguard_json escape=json
     '{"ts":$msec,"client_ip":"$remote_addr","proto":"$server_protocol",'
     '"caddy_abuseguard_site":"protected","caddy_abuseguard_probe":"$abuseguard_probe",'
-    '"site_id":"$abuseguard_site_id","source_kind":"$abuseguard_source_kind",'
+    '"site_id":"$abuseguard_effective_site_id","source_kind":"$abuseguard_source_kind",'
     '"trap":"$abuseguard_trap","bad_host":"$abuseguard_bad_host",'
     '"method_class":"$abuseguard_method_class","status_class":"$abuseguard_status_class"}';
 EOF

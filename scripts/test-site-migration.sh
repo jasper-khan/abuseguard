@@ -207,7 +207,7 @@ extract_function() {
 		printing && /^}$/ { exit }
 	' "$ROOT/install.sh"
 }
-for name in cleanup_temp_tree normalize_caddy_file ensure_site_protected migration_abort migrate_caddy_sites; do
+for name in cleanup_temp_tree normalize_caddy_file caddy_site_id_for_domain ensure_site_id ensure_site_protected migration_abort migrate_caddy_sites; do
 	extract_function "$name" >> "$FUNCTIONS"
 done
 
@@ -281,6 +281,7 @@ cmp "$TMP/transaction/snippet.original" "$TMP/transaction/etc/abuseguard.caddy"
 
 run_migration ok
 grep -q '^[[:space:]]*import abuseguard$' "$TMP/transaction/etc/sites/example.com.caddy"
+grep -qE '^[[:space:]]*vars abuseguard_site_id s_[0-9a-f]{8}$' "$TMP/transaction/etc/sites/example.com.caddy"
 cmp "$ROOT/assets/caddy/abuseguard.caddy" "$TMP/transaction/etc/abuseguard.caddy"
 
 cp -- "$TMP/transaction/Caddyfile.original" "$TMP/transaction/etc/Caddyfile"
