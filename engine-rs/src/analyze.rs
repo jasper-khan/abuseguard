@@ -16,7 +16,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 const STATE_VERSION: u32 = 1;
 const SEEN_ID_CAP: usize = 4096;
@@ -238,7 +239,7 @@ impl<const N: usize> TimeRing<N> {
         }
     }
 
-    fn stats_in(&self, now_ms: i64, window_ms: i64) -> (u32, i64) {
+    fn min_max_in(&self, now_ms: i64, window_ms: i64) -> Option<(u32, i64, i64)> {
         let cutoff = now_ms - window_ms;
         let mut count: u32 = 0;
         let mut min_ts = i64::MAX;
@@ -255,8 +256,21 @@ impl<const N: usize> TimeRing<N> {
                 }
             }
         }
-        let span = if count >= 2 { max_ts - min_ts } else { 0 };
-        (count, span)
+        if count == 0 {
+            None
+        } else {
+            Some((count, min_ts, max_ts))
+        }
+    }
+
+    fn stats_in(&self, now_ms: i64, window_ms: i64) -> (u32, i64) {
+        match self.min_max_in(now_ms, window_ms) {
+            Some((count, min_ts, max_ts)) => {
+                let span = if count >= 2 { max_ts - min_ts } else { 0 };
+                (count, span)
+            }
+            None => (0, 0),
+        }
     }
 }
 
@@ -794,7 +808,52 @@ pub struct LabelEntry {
     pub human_label: String,
 }
 
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
+/// Optional in-memory window metrics captured during replay/explain; never
+/// serialized into persisted decisions.jsonl (existing history shows "未记录").
+#[derive(serde::Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct RuleEvidence {
+    pub window_ms: i64,
+    pub count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count_max: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub denominator: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub good_count_min: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub good_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trap_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trap_count_max: Option<u32>,
+    pub span_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub span_max_ms: Option<i64>,
+    pub is_conservative_bound: bool,
+    pub summary: String,
+}
+
+fn fmt_count_range(min: u32, max: u32) -> String {
+    if min == max {
+        min.to_string()
+    } else {
+        format!("{}..{}", min, max)
+    }
+}
+
+fn fmt_span_range(min_ms: i64, max_ms: i64) -> String {
+    if min_ms == max_ms {
+        format!("{:.1}s", min_ms as f64 / 1000.0)
+    } else {
+        format!(
+            "{:.1}s..{:.1}s",
+            min_ms as f64 / 1000.0,
+            max_ms as f64 / 1000.0
+        )
+    }
+}
+
+#[derive(serde::Serialize, Default, Debug, Clone, PartialEq, Eq)]
 pub struct PassStats {
     pub lines_read: u64,
     pub events_parsed: u64,
@@ -1008,9 +1067,11 @@ impl Analyzer {
         ev: &ParsedEvent,
         ip_str: &str,
         old_newly_triggered: bool,
-    ) -> Option<DecisionRecord> {
+        old_trigger_stats: Option<(u32, i64)>,
+        capture_evidence: bool,
+    ) -> (Option<DecisionRecord>, Option<RuleEvidence>) {
         if !old_newly_triggered {
-            return None;
+            return (None, None);
         }
         let site_label = if ev.site_id.is_empty() {
             UNATTRIBUTED_SITE_ID
@@ -1028,48 +1089,90 @@ impl Analyzer {
         if self.written_decisions.contains(&decision_id) || self.seen_set.contains(&decision_id) {
             self.stats.decisions_deduped += 1;
             self.record_seen_id(decision_id);
-            return None;
+            return (None, None);
         }
         self.stats.old_only_inferred_emitted += 1;
         self.record_seen_id(decision_id.clone());
-        Some(DecisionRecord {
-            decision_id,
-            mode: "shadow".to_string(),
-            action: "old_only_inferred".to_string(),
-            site_id: site_label.to_string(),
-            ip: ip_str.to_string(),
-            rule: "old_web_probe".to_string(),
-            tier: "legacy-probe-90d".to_string(),
-            offense_count: 1,
-            ts_ms: ev.ts_ms,
-            sim_ban_until_ms: ev.ts_ms + BAN_LONG_MS,
-            hour_bucket: ev.ts_ms / HOUR_MS,
-            old_decision: "inferred_web_probe".to_string(),
-            old_jail_enforced: None,
-            truncated_by_old: false,
-            human_label: "unknown".to_string(),
-        })
+        let evidence = if capture_evidence {
+            let (cnt, span) = old_trigger_stats.unwrap_or((5, 0));
+            Some(RuleEvidence {
+                window_ms: WIN_600S_MS,
+                count: cnt,
+                count_max: None,
+                denominator: None,
+                good_count_min: None,
+                good_count: None,
+                trap_count: None,
+                trap_count_max: None,
+                span_ms: span,
+                span_max_ms: None,
+                is_conservative_bound: false,
+                summary: format!(
+                    "legacy web-probe({})={}/5 in 600s, span={:.1}s (log-inferred only)",
+                    ev.proto.transport_str(),
+                    cnt,
+                    span as f64 / 1000.0
+                ),
+            })
+        } else {
+            None
+        };
+        (
+            Some(DecisionRecord {
+                decision_id,
+                mode: "shadow".to_string(),
+                action: "old_only_inferred".to_string(),
+                site_id: site_label.to_string(),
+                ip: ip_str.to_string(),
+                rule: "old_web_probe".to_string(),
+                tier: "legacy-probe-90d".to_string(),
+                offense_count: 1,
+                ts_ms: ev.ts_ms,
+                sim_ban_until_ms: ev.ts_ms + BAN_LONG_MS,
+                hour_bucket: ev.ts_ms / HOUR_MS,
+                old_decision: "inferred_web_probe".to_string(),
+                old_jail_enforced: None,
+                truncated_by_old: false,
+                human_label: "unknown".to_string(),
+            }),
+            evidence,
+        )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn process_event(
         &mut self,
         ev: &ParsedEvent,
     ) -> (Option<DecisionRecord>, Option<ReportCandidateRecord>) {
+        let (d, c, _) = self.process_event_inner(ev, false);
+        (d, c)
+    }
+
+    fn process_event_inner(
+        &mut self,
+        ev: &ParsedEvent,
+        capture_evidence: bool,
+    ) -> (
+        Option<DecisionRecord>,
+        Option<ReportCandidateRecord>,
+        Option<RuleEvidence>,
+    ) {
         // Fail-safe: unreadable or invalid allowlist pauses all new decisions/candidates.
         let allow = match &self.allowlist {
             Some(a) => a,
-            None => return (None, None),
+            None => return (None, None, None),
         };
 
         let ip_str = ev.ip.to_string();
         if allow.contains(&ip_str) {
             self.stats.skipped_allowlisted += 1;
-            return (None, None);
+            return (None, None, None);
         }
 
         // Track log-inferred legacy probe timeline purely for Shadow comparison metadata
         // (distinct from live fail2ban-rs jail enforcement).
         let mut old_just_triggered = false;
+        let mut old_trigger_stats: Option<(u32, i64)> = None;
         let old_ledger_key = format!("{}|{}", HOST_SCOPE_SITE_ID, ip_str);
         if ev.old_probe {
             let old_key = StateKey {
@@ -1081,15 +1184,19 @@ impl Analyzer {
                 match ev.proto {
                     Proto::H1 => {
                         st.old_probe_h1.record(ev.ts_ms, WIN_600S_MS);
-                        if st.old_probe_h1.stats_in(ev.ts_ms, WIN_600S_MS).0 >= 5 {
+                        let (cnt, span) = st.old_probe_h1.stats_in(ev.ts_ms, WIN_600S_MS);
+                        if cnt >= 5 {
                             old_just_triggered = true;
+                            old_trigger_stats = Some((cnt, span));
                             st.old_probe_h1.clear();
                         }
                     }
                     Proto::H2 => {
                         st.old_probe_h2.record(ev.ts_ms, WIN_600S_MS);
-                        if st.old_probe_h2.stats_in(ev.ts_ms, WIN_600S_MS).0 >= 5 {
+                        let (cnt, span) = st.old_probe_h2.stats_in(ev.ts_ms, WIN_600S_MS);
+                        if cnt >= 5 {
                             old_just_triggered = true;
+                            old_trigger_stats = Some((cnt, span));
                             st.old_probe_h2.clear();
                         }
                     }
@@ -1123,36 +1230,52 @@ impl Analyzer {
             SourceKind::Direct => {}
             SourceKind::TrustedProxy => {
                 self.stats.skipped_source_trusted += 1;
-                return (
-                    self.maybe_emit_old_only_inferred(ev, &ip_str, old_newly_triggered),
-                    None,
+                let (d, e) = self.maybe_emit_old_only_inferred(
+                    ev,
+                    &ip_str,
+                    old_newly_triggered,
+                    old_trigger_stats,
+                    capture_evidence,
                 );
+                return (d, None, e);
             }
             SourceKind::Unknown => {
                 self.stats.skipped_source_unknown += 1;
-                return (
-                    self.maybe_emit_old_only_inferred(ev, &ip_str, old_newly_triggered),
-                    None,
+                let (d, e) = self.maybe_emit_old_only_inferred(
+                    ev,
+                    &ip_str,
+                    old_newly_triggered,
+                    old_trigger_stats,
+                    capture_evidence,
                 );
+                return (d, None, e);
             }
         }
 
         let class = classify_event(ev);
         if class == EventClass::Neutral {
-            return (
-                self.maybe_emit_old_only_inferred(ev, &ip_str, old_newly_triggered),
-                None,
+            let (d, e) = self.maybe_emit_old_only_inferred(
+                ev,
+                &ip_str,
+                old_newly_triggered,
+                old_trigger_stats,
+                capture_evidence,
             );
+            return (d, None, e);
         }
 
         // Unattributed records (missing site_id) skip all per-site rules (D1-D4)
         // so upgraded/legacy sites can never cross-contaminate one another.
         if class != EventClass::BadHost && ev.site_id.is_empty() {
             self.stats.skipped_missing_site_id += 1;
-            return (
-                self.maybe_emit_old_only_inferred(ev, &ip_str, old_newly_triggered),
-                None,
+            let (d, e) = self.maybe_emit_old_only_inferred(
+                ev,
+                &ip_str,
+                old_newly_triggered,
+                old_trigger_stats,
+                capture_evidence,
             );
+            return (d, None, e);
         }
 
         let scope_site = if class == EventClass::BadHost {
@@ -1164,7 +1287,7 @@ impl Analyzer {
         if let Some(entry) = self.state.ban_ledger.get(&ledger_key) {
             if ev.ts_ms < entry.sim_ban_until_ms {
                 self.stats.suppressed_while_banned += 1;
-                return (None, None);
+                return (None, None, None);
             }
         }
 
@@ -1209,14 +1332,18 @@ impl Analyzer {
         }
 
         // Evaluate only the dimension(s) triggered by this event class.
-        let matched_rule = self.evaluate_rules(state_key, class, ev.proto, ev.ts_ms);
-        let rule = match matched_rule {
-            Some(r) => r,
+        let matched = self.evaluate_rules(state_key, class, ev.proto, ev.ts_ms, capture_evidence);
+        let (rule, rule_evidence) = match matched {
+            Some(pair) => pair,
             None => {
-                return (
-                    self.maybe_emit_old_only_inferred(ev, &ip_str, old_newly_triggered),
-                    None,
-                )
+                let (d, e) = self.maybe_emit_old_only_inferred(
+                    ev,
+                    &ip_str,
+                    old_newly_triggered,
+                    old_trigger_stats,
+                    capture_evidence,
+                );
+                return (d, None, e);
             }
         };
 
@@ -1225,10 +1352,14 @@ impl Analyzer {
         if !enabled {
             let obs_key = format!("{}|{}|{}|{}", scope_site, ip_str, rule.as_str(), hour_bucket);
             if !self.record_observe_key(obs_key) {
-                return (
-                    self.maybe_emit_old_only_inferred(ev, &ip_str, old_newly_triggered),
-                    None,
+                let (d, e) = self.maybe_emit_old_only_inferred(
+                    ev,
+                    &ip_str,
+                    old_newly_triggered,
+                    old_trigger_stats,
+                    capture_evidence,
                 );
+                return (d, None, e);
             }
             let decision_id = compute_decision_id(
                 scope_site,
@@ -1257,7 +1388,7 @@ impl Analyzer {
                 human_label: "unknown".to_string(),
             };
             self.stats.observe_only_emitted += 1;
-            return (Some(rec), None);
+            return (Some(rec), None, rule_evidence);
         }
 
         // Enabled rule fired: update ledger (with 30-day offense decay) and clear windows.
@@ -1356,7 +1487,12 @@ impl Analyzer {
         }
 
         self.record_seen_id(decision_id);
-        (decision, candidate)
+        let evidence = if decision.is_some() {
+            rule_evidence
+        } else {
+            None
+        };
+        (decision, candidate, evidence)
     }
 
     fn evaluate_rules(
@@ -1365,53 +1501,117 @@ impl Analyzer {
         class: EventClass,
         proto: Proto,
         now_ms: i64,
-    ) -> Option<RuleKind> {
+        capture_evidence: bool,
+    ) -> Option<(RuleKind, Option<RuleEvidence>)> {
         let st = *self.lru.get_or_insert_mut(state_key);
         match class {
             EventClass::TrapHit => {
-                let (h1_cnt, _) = st.trap_h1.stats_in(now_ms, WIN_600S_MS);
-                let (h2_cnt, _) = st.trap_h2.stats_in(now_ms, WIN_600S_MS);
-                let same_proto = match proto {
-                    Proto::H1 => h1_cnt,
-                    Proto::H2 => h2_cnt,
-                    Proto::Other => 0,
+                let h1 = st.trap_h1.min_max_in(now_ms, WIN_600S_MS);
+                let h2 = st.trap_h2.min_max_in(now_ms, WIN_600S_MS);
+                let h1_cnt = h1.map_or(0, |x| x.0);
+                let h2_cnt = h2.map_or(0, |x| x.0);
+                let (same_proto, same_span) = match proto {
+                    Proto::H1 => (h1_cnt, h1.map_or(0, |(_, lo, hi)| hi - lo)),
+                    Proto::H2 => (h2_cnt, h2.map_or(0, |(_, lo, hi)| hi - lo)),
+                    Proto::Other => (0, 0),
                 };
                 if same_proto >= 5 {
-                    return Some(RuleKind::D1a);
+                    let ev = capture_evidence.then(|| RuleEvidence {
+                        window_ms: WIN_600S_MS,
+                        count: same_proto,
+                        count_max: None,
+                        denominator: None,
+                        good_count_min: None,
+                        good_count: None,
+                        trap_count: Some(same_proto),
+                        trap_count_max: None,
+                        span_ms: same_span,
+                        span_max_ms: None,
+                        is_conservative_bound: false,
+                        summary: format!(
+                            "confirmed_trap({})={}/5 in 600s, span={:.1}s",
+                            proto.transport_str(),
+                            same_proto,
+                            same_span as f64 / 1000.0
+                        ),
+                    });
+                    return Some((RuleKind::D1a, ev));
                 }
                 if h1_cnt + h2_cnt >= 5 {
-                    return Some(RuleKind::D1b);
+                    let ev = capture_evidence.then(|| {
+                        let combined_span = match (h1, h2) {
+                            (Some((_, a_lo, a_hi)), Some((_, b_lo, b_hi))) => {
+                                a_hi.max(b_hi) - a_lo.min(b_lo)
+                            }
+                            (Some((_, lo, hi)), None) | (None, Some((_, lo, hi))) => hi - lo,
+                            (None, None) => 0,
+                        };
+                        let total = h1_cnt + h2_cnt;
+                        RuleEvidence {
+                            window_ms: WIN_600S_MS,
+                            count: total,
+                            count_max: None,
+                            denominator: None,
+                            good_count_min: None,
+                            good_count: None,
+                            trap_count: Some(total),
+                            trap_count_max: None,
+                            span_ms: combined_span,
+                            span_max_ms: None,
+                            is_conservative_bound: false,
+                            summary: format!(
+                                "confirmed_trap(h1={}, h2={}, total={}/5) in 600s, span={:.1}s",
+                                h1_cnt,
+                                h2_cnt,
+                                total,
+                                combined_span as f64 / 1000.0
+                            ),
+                        }
+                    });
+                    return Some((RuleKind::D1b, ev));
                 }
-                if self.check_d2_trap(&st, now_ms) {
-                    return Some(RuleKind::D2Trap);
+                if let Some(ev) = self.check_d2_trap(&st, now_ms, capture_evidence) {
+                    return Some((RuleKind::D2Trap, ev));
                 }
                 None
             }
             EventClass::NotFound => {
-                if self.check_d2_trap(&st, now_ms) {
-                    return Some(RuleKind::D2Trap);
+                if let Some(ev) = self.check_d2_trap(&st, now_ms, capture_evidence) {
+                    return Some((RuleKind::D2Trap, ev));
                 }
-                if self.check_d2_pure(&st, now_ms) {
-                    return Some(RuleKind::D2Pure);
-                }
-                None
-            }
-            EventClass::AuthFail => {
-                if self.check_d3(&st, now_ms) {
-                    return Some(RuleKind::D3);
+                if let Some(ev) = self.check_d2_pure(&st, now_ms, capture_evidence) {
+                    return Some((RuleKind::D2Pure, ev));
                 }
                 None
             }
-            EventClass::RateLimitHit => {
-                if self.check_d4(&st, now_ms) {
-                    return Some(RuleKind::D4);
-                }
-                None
-            }
+            EventClass::AuthFail => self
+                .check_d3(&st, now_ms, capture_evidence)
+                .map(|ev| (RuleKind::D3, ev)),
+            EventClass::RateLimitHit => self
+                .check_d4(&st, now_ms, capture_evidence)
+                .map(|ev| (RuleKind::D4, ev)),
             EventClass::BadHost => {
                 let (cnt, span) = st.bad_host.stats_in(now_ms, WIN_600S_MS);
                 if cnt >= 8 && span >= SPAN_10S_MS {
-                    return Some(RuleKind::D5);
+                    let ev = capture_evidence.then(|| RuleEvidence {
+                        window_ms: WIN_600S_MS,
+                        count: cnt,
+                        count_max: None,
+                        denominator: None,
+                        good_count_min: None,
+                        good_count: None,
+                        trap_count: None,
+                        trap_count_max: None,
+                        span_ms: span,
+                        span_max_ms: None,
+                        is_conservative_bound: false,
+                        summary: format!(
+                            "bad_host={} (>=8), span={:.1}s (>=10s) in 600s",
+                            cnt,
+                            span as f64 / 1000.0
+                        ),
+                    });
+                    return Some((RuleKind::D5, ev));
                 }
                 None
             }
@@ -1421,7 +1621,12 @@ impl Analyzer {
 
     /// D2-1: >=1 trap60 AND 404 >= 10 AND 404/(404+good) >= 70% AND span >= 30s.
     /// Conservative bounds guarantee zero false positives when a bucket straddles now-60s.
-    fn check_d2_trap(&mut self, st: &KeyState, now_ms: i64) -> bool {
+    fn check_d2_trap(
+        &mut self,
+        st: &KeyState,
+        now_ms: i64,
+        capture_evidence: bool,
+    ) -> Option<Option<RuleEvidence>> {
         let trap = st.trap60.query(now_ms, WIN_60S_MS, BUCKET_5S_MS);
         let nf = st.not_found.query(now_ms, WIN_60S_MS, BUCKET_5S_MS);
         let good = st.ord_good.query(now_ms, WIN_60S_MS, BUCKET_5S_MS);
@@ -1431,7 +1636,52 @@ impl Analyzer {
             && nf.min_span_ms >= SPAN_30S_MS
             && ratio_ge(nf.min_count, good.max_count, 7, 10);
         if guaranteed {
-            return true;
+            let ev = capture_evidence.then(|| {
+                let denom = nf.min_count.saturating_add(good.max_count);
+                let pct = if denom > 0 {
+                    (nf.min_count as f64) * 100.0 / (denom as f64)
+                } else {
+                    0.0
+                };
+                let straddled = trap.min_count != trap.max_count
+                    || nf.min_count != nf.max_count
+                    || nf.min_span_ms != nf.max_span_ms
+                    || good.min_count != good.max_count;
+                let summary = if !straddled {
+                    format!(
+                        "trap60={} (>=1), 404={}/{} ({:.1}% >= 70%), span={:.1}s (>=30s) in 60s",
+                        trap.min_count,
+                        nf.min_count,
+                        denom,
+                        pct,
+                        nf.min_span_ms as f64 / 1000.0
+                    )
+                } else {
+                    format!(
+                        "trap60={} (>=1), 404={}, good={} (conservative ratio>={:.1}%, >=70%), span={} (>=30s) in 60s [conservative bounds]",
+                        fmt_count_range(trap.min_count, trap.max_count),
+                        fmt_count_range(nf.min_count, nf.max_count),
+                        fmt_count_range(good.min_count, good.max_count),
+                        pct,
+                        fmt_span_range(nf.min_span_ms, nf.max_span_ms),
+                    )
+                };
+                RuleEvidence {
+                    window_ms: WIN_60S_MS,
+                    count: nf.min_count,
+                    count_max: Some(nf.max_count),
+                    denominator: Some(denom),
+                    good_count_min: Some(good.min_count),
+                    good_count: Some(good.max_count),
+                    trap_count: Some(trap.min_count),
+                    trap_count_max: Some(trap.max_count),
+                    span_ms: nf.min_span_ms,
+                    span_max_ms: Some(nf.max_span_ms),
+                    is_conservative_bound: straddled,
+                    summary,
+                }
+            });
+            return Some(ev);
         }
         let possible = trap.max_count >= 1
             && nf.max_count >= 10
@@ -1440,11 +1690,16 @@ impl Analyzer {
         if possible {
             self.stats.ambiguous_boundary_skips += 1;
         }
-        false
+        None
     }
 
     /// D2-2: 404 >= 25 AND 404/(404+good) >= 80% AND span >= 30s.
-    fn check_d2_pure(&mut self, st: &KeyState, now_ms: i64) -> bool {
+    fn check_d2_pure(
+        &mut self,
+        st: &KeyState,
+        now_ms: i64,
+        capture_evidence: bool,
+    ) -> Option<Option<RuleEvidence>> {
         let nf = st.not_found.query(now_ms, WIN_60S_MS, BUCKET_5S_MS);
         let good = st.ord_good.query(now_ms, WIN_60S_MS, BUCKET_5S_MS);
 
@@ -1452,7 +1707,49 @@ impl Analyzer {
             && nf.min_span_ms >= SPAN_30S_MS
             && ratio_ge(nf.min_count, good.max_count, 8, 10);
         if guaranteed {
-            return true;
+            let ev = capture_evidence.then(|| {
+                let denom = nf.min_count.saturating_add(good.max_count);
+                let pct = if denom > 0 {
+                    (nf.min_count as f64) * 100.0 / (denom as f64)
+                } else {
+                    0.0
+                };
+                let straddled = nf.min_count != nf.max_count
+                    || nf.min_span_ms != nf.max_span_ms
+                    || good.min_count != good.max_count;
+                let summary = if !straddled {
+                    format!(
+                        "404={}/{} ({:.1}% >= 80%), span={:.1}s (>=30s) in 60s",
+                        nf.min_count,
+                        denom,
+                        pct,
+                        nf.min_span_ms as f64 / 1000.0
+                    )
+                } else {
+                    format!(
+                        "404={}, good={} (conservative ratio>={:.1}%, >=80%), span={} (>=30s) in 60s [conservative bounds]",
+                        fmt_count_range(nf.min_count, nf.max_count),
+                        fmt_count_range(good.min_count, good.max_count),
+                        pct,
+                        fmt_span_range(nf.min_span_ms, nf.max_span_ms),
+                    )
+                };
+                RuleEvidence {
+                    window_ms: WIN_60S_MS,
+                    count: nf.min_count,
+                    count_max: Some(nf.max_count),
+                    denominator: Some(denom),
+                    good_count_min: Some(good.min_count),
+                    good_count: Some(good.max_count),
+                    trap_count: None,
+                    trap_count_max: None,
+                    span_ms: nf.min_span_ms,
+                    span_max_ms: Some(nf.max_span_ms),
+                    is_conservative_bound: straddled,
+                    summary,
+                }
+            });
+            return Some(ev);
         }
         let possible = nf.max_count >= 25
             && nf.max_span_ms >= SPAN_30S_MS
@@ -1460,11 +1757,16 @@ impl Analyzer {
         if possible {
             self.stats.ambiguous_boundary_skips += 1;
         }
-        false
+        None
     }
 
     /// D3: auth_fail >= 12 AND write_ok/(write_ok+auth_fail) < 10% AND span >= 30s (120s window).
-    fn check_d3(&mut self, st: &KeyState, now_ms: i64) -> bool {
+    fn check_d3(
+        &mut self,
+        st: &KeyState,
+        now_ms: i64,
+        capture_evidence: bool,
+    ) -> Option<Option<RuleEvidence>> {
         let af = st.auth_fail.query(now_ms, WIN_120S_MS, BUCKET_10S_MS);
         let wok = st.write_ok.query(now_ms, WIN_120S_MS, BUCKET_10S_MS);
 
@@ -1473,7 +1775,50 @@ impl Analyzer {
             && af.min_span_ms >= SPAN_30S_MS
             && (9u64 * (wok.max_count as u64)) < (af.min_count as u64);
         if guaranteed {
-            return true;
+            let ev = capture_evidence.then(|| {
+                let denom = af.min_count.saturating_add(wok.max_count);
+                let ok_pct = if denom > 0 {
+                    (wok.max_count as f64) * 100.0 / (denom as f64)
+                } else {
+                    0.0
+                };
+                let straddled = af.min_count != af.max_count
+                    || af.min_span_ms != af.max_span_ms
+                    || wok.min_count != wok.max_count;
+                let summary = if !straddled {
+                    format!(
+                        "auth_fail={}, write_ok={}/{} ({:.1}% < 10%), span={:.1}s (>=30s) in 120s",
+                        af.min_count,
+                        wok.max_count,
+                        denom,
+                        ok_pct,
+                        af.min_span_ms as f64 / 1000.0
+                    )
+                } else {
+                    format!(
+                        "auth_fail={}, write_ok={} (conservative write_ok<={:.1}%, <10%), span={} (>=30s) in 120s [conservative bounds]",
+                        fmt_count_range(af.min_count, af.max_count),
+                        fmt_count_range(wok.min_count, wok.max_count),
+                        ok_pct,
+                        fmt_span_range(af.min_span_ms, af.max_span_ms),
+                    )
+                };
+                RuleEvidence {
+                    window_ms: WIN_120S_MS,
+                    count: af.min_count,
+                    count_max: Some(af.max_count),
+                    denominator: Some(denom),
+                    good_count_min: Some(wok.min_count),
+                    good_count: Some(wok.max_count),
+                    trap_count: None,
+                    trap_count_max: None,
+                    span_ms: af.min_span_ms,
+                    span_max_ms: Some(af.max_span_ms),
+                    is_conservative_bound: straddled,
+                    summary,
+                }
+            });
+            return Some(ev);
         }
         let possible = af.max_count >= 12
             && af.max_span_ms >= SPAN_30S_MS
@@ -1481,21 +1826,56 @@ impl Analyzer {
         if possible {
             self.stats.ambiguous_boundary_skips += 1;
         }
-        false
+        None
     }
 
     /// D4: 429 >= 15 AND span >= 30s (60s window).
-    fn check_d4(&mut self, st: &KeyState, now_ms: i64) -> bool {
+    fn check_d4(
+        &mut self,
+        st: &KeyState,
+        now_ms: i64,
+        capture_evidence: bool,
+    ) -> Option<Option<RuleEvidence>> {
         let rl = st.rate_limit.query(now_ms, WIN_60S_MS, BUCKET_5S_MS);
         let guaranteed = rl.min_count >= 15 && rl.min_span_ms >= SPAN_30S_MS;
         if guaranteed {
-            return true;
+            let ev = capture_evidence.then(|| {
+                let straddled = rl.min_count != rl.max_count || rl.min_span_ms != rl.max_span_ms;
+                let summary = if !straddled {
+                    format!(
+                        "429={} (>=15), span={:.1}s (>=30s) in 60s",
+                        rl.min_count,
+                        rl.min_span_ms as f64 / 1000.0
+                    )
+                } else {
+                    format!(
+                        "429={} (>=15), span={} (>=30s) in 60s [conservative bounds]",
+                        fmt_count_range(rl.min_count, rl.max_count),
+                        fmt_span_range(rl.min_span_ms, rl.max_span_ms),
+                    )
+                };
+                RuleEvidence {
+                    window_ms: WIN_60S_MS,
+                    count: rl.min_count,
+                    count_max: Some(rl.max_count),
+                    denominator: None,
+                    good_count_min: None,
+                    good_count: None,
+                    trap_count: None,
+                    trap_count_max: None,
+                    span_ms: rl.min_span_ms,
+                    span_max_ms: Some(rl.max_span_ms),
+                    is_conservative_bound: straddled,
+                    summary,
+                }
+            });
+            return Some(ev);
         }
         let possible = rl.max_count >= 15 && rl.max_span_ms >= SPAN_30S_MS;
         if possible {
             self.stats.ambiguous_boundary_skips += 1;
         }
-        false
+        None
     }
 
     fn sync_active_window(&mut self, ledger_key: &str, st: &KeyState) {
@@ -1659,15 +2039,20 @@ fn detect_access_log_path() -> String {
     "/var/log/caddy/abuseguard-access.json".to_string()
 }
 
-fn consume_file_from_offset(
+fn consume_file_with<FD, FC>(
     analyzer: &mut Analyzer,
     path: &str,
     inode: u64,
     start_offset: u64,
-    decisions_path: &str,
-    candidates_path: &str,
+    capture_evidence: bool,
     last_ts_ms: &mut i64,
-) -> Result<u64, String> {
+    mut on_decision: FD,
+    mut on_candidate: FC,
+) -> Result<u64, String>
+where
+    FD: FnMut(DecisionRecord, Option<RuleEvidence>) -> Result<(), String>,
+    FC: FnMut(ReportCandidateRecord) -> Result<(), String>,
+{
     let mut f = File::open(path).map_err(io_err)?;
     f.seek(SeekFrom::Start(start_offset)).map_err(io_err)?;
     let mut reader = BufReader::new(f);
@@ -1692,18 +2077,41 @@ fn consume_file_from_offset(
             if ev.ts_ms > *last_ts_ms {
                 *last_ts_ms = ev.ts_ms;
             }
-            let (dec, cand) = analyzer.process_event(&ev);
+            let (dec, cand, evid) = analyzer.process_event_inner(&ev, capture_evidence);
             if let Some(d) = dec {
-                append_jsonl(decisions_path, &d)?;
-                analyzer.written_decisions.insert(d.decision_id);
+                let id = d.decision_id.clone();
+                on_decision(d, evid)?;
+                analyzer.written_decisions.insert(id);
             }
             if let Some(c) = cand {
-                append_jsonl(candidates_path, &c)?;
-                analyzer.written_candidates.insert(c.decision_id);
+                let id = c.decision_id.clone();
+                on_candidate(c)?;
+                analyzer.written_candidates.insert(id);
             }
         }
     }
     Ok(offset)
+}
+
+fn consume_file_from_offset(
+    analyzer: &mut Analyzer,
+    path: &str,
+    inode: u64,
+    start_offset: u64,
+    decisions_path: &str,
+    candidates_path: &str,
+    last_ts_ms: &mut i64,
+) -> Result<u64, String> {
+    consume_file_with(
+        analyzer,
+        path,
+        inode,
+        start_offset,
+        false,
+        last_ts_ms,
+        |d, _| append_jsonl(decisions_path, &d),
+        |c| append_jsonl(candidates_path, &c),
+    )
 }
 
 /// Locates the rotated sibling file that holds `prev_inode`, supporting both
@@ -1830,11 +2238,14 @@ pub struct SummaryRow {
     pub has_review_evidence: bool,
 }
 
-pub fn build_shadow_summary(
-    decisions_path: &str,
+fn load_label_overrides_filtered(
     labels_path: &str,
-) -> Result<Vec<SummaryRow>, String> {
+    only_ids: Option<&HashSet<String>>,
+) -> HashMap<String, String> {
     let mut label_overrides: HashMap<String, String> = HashMap::new();
+    if labels_path.is_empty() {
+        return label_overrides;
+    }
     if let Ok(f) = File::open(labels_path) {
         for line in BufReader::new(f).lines().map_while(Result::ok) {
             let trimmed = line.trim();
@@ -1842,31 +2253,85 @@ pub fn build_shadow_summary(
                 continue;
             }
             if let Ok(lbl) = serde_json::from_str::<LabelEntry>(trimmed) {
-                label_overrides.insert(lbl.decision_id, lbl.human_label);
+                if only_ids.map_or(true, |set| set.contains(&lbl.decision_id)) {
+                    label_overrides.insert(lbl.decision_id, lbl.human_label);
+                }
             }
         }
     }
+    label_overrides
+}
 
-    let mut rows: BTreeMap<(String, String), SummaryRow> = BTreeMap::new();
+fn for_each_decision_record<F>(
+    decisions_path: &str,
+    allow_missing: bool,
+    mut on_record: F,
+) -> Result<(), String>
+where
+    F: FnMut(DecisionRecord),
+{
     let f = match File::open(decisions_path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(io_err(e)),
+        Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("open decisions {}: {}", decisions_path, io_err(e))),
     };
     for line in BufReader::new(f).lines().map_while(Result::ok) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let rec: DecisionRecord = match serde_json::from_str(trimmed) {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
+        if let Ok(rec) = serde_json::from_str::<DecisionRecord>(trimmed) {
+            on_record(rec);
+        }
+    }
+    Ok(())
+}
+
+fn load_candidates_filtered(
+    candidates_path: &str,
+    allow_missing: bool,
+    only_ids: &HashSet<String>,
+) -> Result<HashMap<String, ReportCandidateRecord>, String> {
+    let mut out = HashMap::new();
+    if candidates_path.is_empty() {
+        return Ok(out);
+    }
+    let f = match File::open(candidates_path) {
+        Ok(f) => f,
+        Err(e) if allow_missing && e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(format!("open candidates {}: {}", candidates_path, io_err(e))),
+    };
+    if only_ids.is_empty() {
+        return Ok(out);
+    }
+    for line in BufReader::new(f).lines() {
+        let line = line.map_err(|e| format!("read candidates {}: {}", candidates_path, io_err(e)))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(rec) = serde_json::from_str::<ReportCandidateRecord>(trimmed) {
+            if only_ids.contains(&rec.decision_id) {
+                out.insert(rec.decision_id.clone(), rec);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct SummaryAccumulator {
+    rows: BTreeMap<(String, String), SummaryRow>,
+}
+
+impl SummaryAccumulator {
+    fn add(&mut self, rec: &DecisionRecord, label_overrides: &HashMap<String, String>) {
         let label = label_overrides
             .get(&rec.decision_id)
             .map(|s| s.as_str())
             .unwrap_or(rec.human_label.as_str());
-        let row = rows
+        let row = self
+            .rows
             .entry((rec.site_id.clone(), rec.rule.clone()))
             .or_insert_with(|| SummaryRow {
                 site_id: rec.site_id.clone(),
@@ -1889,16 +2354,80 @@ pub fn build_shadow_summary(
         }
     }
 
-    let mut out: Vec<SummaryRow> = rows.into_values().collect();
-    for r in &mut out {
-        r.has_review_evidence = r.candidates > 0 && r.unknown_label == 0;
+    fn finish(self) -> Vec<SummaryRow> {
+        let mut out: Vec<SummaryRow> = self.rows.into_values().collect();
+        for r in &mut out {
+            r.has_review_evidence = r.candidates > 0 && r.unknown_label == 0;
+        }
+        out
     }
-    Ok(out)
+}
+
+pub fn summarize_decisions(
+    decisions: &[DecisionRecord],
+    label_overrides: &HashMap<String, String>,
+) -> Vec<SummaryRow> {
+    let mut acc = SummaryAccumulator::default();
+    for rec in decisions {
+        acc.add(rec, label_overrides);
+    }
+    acc.finish()
+}
+
+fn print_summary_table(rows: &[SummaryRow]) {
+    if rows.is_empty() {
+        println!("No shadow candidates recorded yet (0 candidates is not false-positive evidence).");
+        return;
+    }
+    println!(
+        "{:<15} {:<14} {:>10} {:>8} {:>9} {:>8} {:>9} {:>8} {:>9} {:>9}",
+        "site_id",
+        "rule",
+        "candidates",
+        "new_ban",
+        "old_only",
+        "benign",
+        "malicious",
+        "unknown",
+        "trunc_old",
+        "evidenced"
+    );
+    for r in rows {
+        println!(
+            "{:<15} {:<14} {:>10} {:>8} {:>9} {:>8} {:>9} {:>8} {:>9} {:>9}",
+            r.site_id,
+            r.rule,
+            r.candidates,
+            r.shadow_bans,
+            r.old_only_inferred,
+            r.confirmed_benign,
+            r.confirmed_malicious,
+            r.unknown_label,
+            r.truncated_by_old,
+            r.has_review_evidence
+        );
+    }
+}
+
+pub fn build_shadow_summary(
+    decisions_path: &str,
+    labels_path: &str,
+) -> Result<Vec<SummaryRow>, String> {
+    let label_overrides = load_label_overrides_filtered(labels_path, None);
+    let mut acc = SummaryAccumulator::default();
+    for_each_decision_record(decisions_path, true, |rec| acc.add(&rec, &label_overrides))?;
+    Ok(acc.finish())
 }
 
 // --- CLI entrypoint ----------------------------------------------------------
 
 pub fn run(args: &[String]) -> i32 {
+    match args.first().map(|s| s.as_str()) {
+        Some("replay") => return run_replay_cli(&args[1..]),
+        Some("explain") => return run_explain_cli(&args[1..]),
+        _ => {}
+    }
+
     let mut watch = false;
     let mut summary = false;
     let mut json_out = false;
@@ -1967,7 +2496,7 @@ pub fn run(args: &[String]) -> i32 {
             },
             _ => {
                 logf(&format!(
-                    "analyze: unknown arg {:?} (use --once | --watch [--interval-ms N] | --summary [--json] | --config/--log/--state/--decisions/--candidates/--labels/--allowlist)",
+                    "analyze: unknown arg {:?} (use --once | --watch [--interval-ms N] | --summary [--json] | replay ... | explain ... | --config/--log/--state/--decisions/--candidates/--labels/--allowlist)",
                     a
                 ));
                 return 2;
@@ -2029,28 +2558,8 @@ pub fn run(args: &[String]) -> i32 {
                         "{}",
                         serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string())
                     );
-                } else if rows.is_empty() {
-                    println!("No shadow candidates recorded yet (0 candidates is not false-positive evidence).");
                 } else {
-                    println!(
-                        "{:<15} {:<14} {:>10} {:>8} {:>9} {:>8} {:>9} {:>8} {:>9} {:>9}",
-                        "site_id", "rule", "candidates", "new_ban", "old_only", "benign", "malicious", "unknown", "trunc_old", "evidenced"
-                    );
-                    for r in &rows {
-                        println!(
-                            "{:<15} {:<14} {:>10} {:>8} {:>9} {:>8} {:>9} {:>8} {:>9} {:>9}",
-                            r.site_id,
-                            r.rule,
-                            r.candidates,
-                            r.shadow_bans,
-                            r.old_only_inferred,
-                            r.confirmed_benign,
-                            r.confirmed_malicious,
-                            r.unknown_label,
-                            r.truncated_by_old,
-                            r.has_review_evidence
-                        );
-                    }
+                    print_summary_table(&rows);
                 }
                 0
             }
@@ -2199,6 +2708,1242 @@ fn watch_tick(
         *live = None;
     }
     tick_result
+}
+
+// --- offline isolated replay & read-only decision explain --------------------
+
+const DEFAULT_PROD_STATE_DIR: &str = "/var/lib/caddy-abuseguard";
+
+#[derive(serde::Serialize, Debug, Clone)]
+pub struct ReplayResult {
+    pub files: Vec<String>,
+    pub stats: PassStats,
+    pub summary: Vec<SummaryRow>,
+    pub decisions: Vec<DecisionRecord>,
+    pub candidates: Vec<ReportCandidateRecord>,
+}
+
+#[derive(serde::Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct ReplayDiff {
+    pub unchanged_count: usize,
+    pub added: Vec<DecisionRecord>,
+    pub removed: Vec<DecisionRecord>,
+    pub base_summary: Vec<SummaryRow>,
+    pub compare_summary: Vec<SummaryRow>,
+    pub base_report_candidates: usize,
+    pub compare_report_candidates: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SemanticDecisionKey {
+    site_id: String,
+    ip: String,
+    rule: String,
+    action: String,
+    tier: String,
+    ts_ms: i64,
+}
+
+impl SemanticDecisionKey {
+    fn from_record(r: &DecisionRecord) -> Self {
+        Self {
+            site_id: r.site_id.clone(),
+            ip: r.ip.clone(),
+            rule: r.rule.clone(),
+            action: r.action.clone(),
+            tier: r.tier.clone(),
+            ts_ms: r.ts_ms,
+        }
+    }
+}
+
+fn push_replay_event(
+    analyzer: &mut Analyzer,
+    ev: &ParsedEvent,
+    capture_evidence: bool,
+    decisions: &mut Vec<DecisionRecord>,
+    evidences: &mut Vec<Option<RuleEvidence>>,
+    candidates: &mut Vec<ReportCandidateRecord>,
+) {
+    let (dec, cand, evid) = analyzer.process_event_inner(ev, capture_evidence);
+    if let Some(d) = dec {
+        let id = d.decision_id.clone();
+        decisions.push(d);
+        if capture_evidence {
+            evidences.push(evid);
+        }
+        analyzer.written_decisions.insert(id);
+    }
+    if let Some(c) = cand {
+        let id = c.decision_id.clone();
+        candidates.push(c);
+        analyzer.written_candidates.insert(id);
+    }
+}
+
+fn replay_files_inner(
+    cfg: &AnalyzerCfg,
+    allowlist_path: &str,
+    log_paths: &[String],
+    capture_evidence: bool,
+) -> Result<(ReplayResult, Vec<Option<RuleEvidence>>), String> {
+    if log_paths.is_empty() {
+        return Err("replay requires at least one log file".to_string());
+    }
+    if allowlist_path.is_empty() {
+        return Err(
+            "allowlist path is required (pass --allowlist <path> or --config <path>)".to_string(),
+        );
+    }
+    let allowlist = load_allowlist(allowlist_path)
+        .map_err(|e| format!("allowlist fail-safe pause ({}): {}", allowlist_path, e))?;
+
+    // Constructively isolated: always starts from empty PersistedState, never
+    // reads analyzer-state.json, never takes .analyze.lock, never writes prod paths.
+    let mut analyzer = Analyzer::new(cfg.clone(), Some(allowlist), PersistedState::default());
+    let mut decisions: Vec<DecisionRecord> = Vec::new();
+    let mut evidences: Vec<Option<RuleEvidence>> = Vec::new();
+    let mut candidates: Vec<ReportCandidateRecord> = Vec::new();
+    let mut buf = String::new();
+
+    for path in log_paths {
+        let f = File::open(path).map_err(|e| format!("open log {}: {}", path, io_err(e)))?;
+        let meta = f
+            .metadata()
+            .map_err(|e| format!("stat log {}: {}", path, io_err(e)))?;
+        let inode = file_inode(&meta);
+        let mut reader = BufReader::new(f);
+        let mut offset: u64 = 0;
+
+        loop {
+            buf.clear();
+            let line_offset = offset;
+            let n = reader.read_line(&mut buf).map_err(io_err)?;
+            if n == 0 || !buf.ends_with('\n') {
+                break;
+            }
+            offset += n as u64;
+            analyzer.stats.lines_read += 1;
+            if let Some(ev) = parse_log_line(&buf, inode, line_offset) {
+                analyzer.stats.events_parsed += 1;
+                push_replay_event(
+                    &mut analyzer,
+                    &ev,
+                    capture_evidence,
+                    &mut decisions,
+                    &mut evidences,
+                    &mut candidates,
+                );
+            }
+        }
+    }
+
+    let summary = summarize_decisions(&decisions, &HashMap::new());
+    let res = ReplayResult {
+        files: log_paths.to_vec(),
+        stats: analyzer.stats,
+        summary,
+        decisions,
+        candidates,
+    };
+    Ok((res, evidences))
+}
+
+pub fn replay_files(
+    cfg: &AnalyzerCfg,
+    allowlist_path: &str,
+    log_paths: &[String],
+) -> Result<ReplayResult, String> {
+    let (res, _) = replay_files_inner(cfg, allowlist_path, log_paths, false)?;
+    Ok(res)
+}
+
+/// Runs base and compare rule configs in a single lockstep pass over one loaded
+/// allowlist and one open handle per log file, guaranteeing identical inputs
+/// even when live traffic is appending to an active access log.
+pub fn replay_compare_files(
+    base_cfg: &AnalyzerCfg,
+    compare_cfg: &AnalyzerCfg,
+    allowlist_path: &str,
+    log_paths: &[String],
+) -> Result<(ReplayResult, ReplayResult, ReplayDiff), String> {
+    if log_paths.is_empty() {
+        return Err("replay requires at least one log file".to_string());
+    }
+    if allowlist_path.is_empty() {
+        return Err(
+            "allowlist path is required (pass --allowlist <path> or --config <path>)".to_string(),
+        );
+    }
+    let allowlist = load_allowlist(allowlist_path)
+        .map_err(|e| format!("allowlist fail-safe pause ({}): {}", allowlist_path, e))?;
+
+    let mut base_analyzer = Analyzer::new(
+        base_cfg.clone(),
+        Some(allowlist.clone()),
+        PersistedState::default(),
+    );
+    let mut cmp_analyzer =
+        Analyzer::new(compare_cfg.clone(), Some(allowlist), PersistedState::default());
+
+    let mut base_decisions: Vec<DecisionRecord> = Vec::new();
+    let mut base_candidates: Vec<ReportCandidateRecord> = Vec::new();
+    let mut cmp_decisions: Vec<DecisionRecord> = Vec::new();
+    let mut cmp_candidates: Vec<ReportCandidateRecord> = Vec::new();
+    let mut unused_ev: Vec<Option<RuleEvidence>> = Vec::new();
+    let mut buf = String::new();
+
+    for path in log_paths {
+        let f = File::open(path).map_err(|e| format!("open log {}: {}", path, io_err(e)))?;
+        let meta = f
+            .metadata()
+            .map_err(|e| format!("stat log {}: {}", path, io_err(e)))?;
+        let inode = file_inode(&meta);
+        let mut reader = BufReader::new(f);
+        let mut offset: u64 = 0;
+
+        loop {
+            buf.clear();
+            let line_offset = offset;
+            let n = reader.read_line(&mut buf).map_err(io_err)?;
+            if n == 0 || !buf.ends_with('\n') {
+                break;
+            }
+            offset += n as u64;
+            base_analyzer.stats.lines_read += 1;
+            cmp_analyzer.stats.lines_read += 1;
+            if let Some(ev) = parse_log_line(&buf, inode, line_offset) {
+                base_analyzer.stats.events_parsed += 1;
+                cmp_analyzer.stats.events_parsed += 1;
+                push_replay_event(
+                    &mut base_analyzer,
+                    &ev,
+                    false,
+                    &mut base_decisions,
+                    &mut unused_ev,
+                    &mut base_candidates,
+                );
+                push_replay_event(
+                    &mut cmp_analyzer,
+                    &ev,
+                    false,
+                    &mut cmp_decisions,
+                    &mut unused_ev,
+                    &mut cmp_candidates,
+                );
+            }
+        }
+    }
+
+    let base_summary = summarize_decisions(&base_decisions, &HashMap::new());
+    let cmp_summary = summarize_decisions(&cmp_decisions, &HashMap::new());
+    let base_res = ReplayResult {
+        files: log_paths.to_vec(),
+        stats: base_analyzer.stats,
+        summary: base_summary,
+        decisions: base_decisions,
+        candidates: base_candidates,
+    };
+    let cmp_res = ReplayResult {
+        files: log_paths.to_vec(),
+        stats: cmp_analyzer.stats,
+        summary: cmp_summary,
+        decisions: cmp_decisions,
+        candidates: cmp_candidates,
+    };
+    let diff = diff_replay_results(&base_res, &cmp_res);
+    Ok((base_res, cmp_res, diff))
+}
+
+pub fn diff_replay_results(base: &ReplayResult, compare: &ReplayResult) -> ReplayDiff {
+    let mut cmp_counts: HashMap<SemanticDecisionKey, usize> = HashMap::new();
+    for d in &compare.decisions {
+        *cmp_counts
+            .entry(SemanticDecisionKey::from_record(d))
+            .or_insert(0) += 1;
+    }
+    let mut unchanged_count = 0usize;
+    let mut removed = Vec::new();
+    for d in &base.decisions {
+        let k = SemanticDecisionKey::from_record(d);
+        if let Some(cnt) = cmp_counts.get_mut(&k) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                unchanged_count += 1;
+                continue;
+            }
+        }
+        removed.push(d.clone());
+    }
+
+    let mut base_counts: HashMap<SemanticDecisionKey, usize> = HashMap::new();
+    for d in &base.decisions {
+        *base_counts
+            .entry(SemanticDecisionKey::from_record(d))
+            .or_insert(0) += 1;
+    }
+    let mut added = Vec::new();
+    for d in &compare.decisions {
+        let k = SemanticDecisionKey::from_record(d);
+        if let Some(cnt) = base_counts.get_mut(&k) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                continue;
+            }
+        }
+        added.push(d.clone());
+    }
+
+    ReplayDiff {
+        unchanged_count,
+        added,
+        removed,
+        base_summary: base.summary.clone(),
+        compare_summary: compare.summary.clone(),
+        base_report_candidates: base.candidates.len(),
+        compare_report_candidates: compare.candidates.len(),
+    }
+}
+
+fn normalize_dir_path(p: &str) -> PathBuf {
+    let path = Path::new(p);
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    // Resolve existing prefix if the leaf dir has not been created yet.
+    let mut existing = path.to_path_buf();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        match existing.file_name() {
+            Some(name) => tail.push(name.to_os_string()),
+            None => break,
+        }
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut base = if existing.as_os_str().is_empty() {
+        PathBuf::new()
+    } else {
+        fs::canonicalize(&existing).unwrap_or(existing)
+    };
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    base.components().collect()
+}
+
+fn replay_target_filenames(has_compare: bool) -> &'static [&'static str] {
+    if has_compare {
+        &[
+            "decisions.jsonl",
+            "report-candidates.jsonl",
+            "compare-decisions.jsonl",
+            "compare-report-candidates.jsonl",
+            "diff.json",
+        ]
+    } else {
+        &["decisions.jsonl", "report-candidates.jsonl"]
+    }
+}
+
+pub fn validate_replay_out_dir(
+    out_dir: &str,
+    forbidden_dirs: &[&str],
+    has_compare: bool,
+) -> Result<(), String> {
+    if out_dir.trim().is_empty() {
+        return Err("replay --out-dir must not be empty".to_string());
+    }
+    let out_path = Path::new(out_dir);
+    if let Ok(m) = fs::metadata(out_path) {
+        if !m.is_dir() {
+            return Err(format!(
+                "replay --out-dir {} exists and is not a directory",
+                out_dir
+            ));
+        }
+    }
+    let out_norm = normalize_dir_path(out_dir);
+    if out_path.join("analyzer-state.json").exists() {
+        return Err(format!(
+            "refusing to write replay output into {} (contains analyzer-state.json)",
+            out_dir
+        ));
+    }
+    for &forbid in forbidden_dirs {
+        if forbid.is_empty() {
+            continue;
+        }
+        if out_norm == normalize_dir_path(forbid) {
+            return Err(format!(
+                "refusing to write replay output into production state_dir {}",
+                forbid
+            ));
+        }
+    }
+    if out_norm == normalize_dir_path(DEFAULT_PROD_STATE_DIR) {
+        return Err(format!(
+            "refusing to write replay output into default state_dir {}",
+            DEFAULT_PROD_STATE_DIR
+        ));
+    }
+    for &name in replay_target_filenames(has_compare) {
+        let target = out_path.join(name);
+        if fs::symlink_metadata(&target).is_ok() {
+            return Err(format!(
+                "refusing to overwrite existing {} in {}; pass a fresh --out-dir",
+                name, out_dir
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Creates missing directory components with `mode`, leaving permissions of any
+/// pre-existing directory untouched.
+fn ensure_dir_without_chmod_existing(path: &Path, mode: u32) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match fs::metadata(path) {
+        Ok(m) if m.is_dir() => return Ok(()),
+        Ok(_) => return Err(format!("{} exists and is not a directory", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err(e)),
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure_dir_without_chmod_existing(parent, mode)?;
+        }
+    }
+    fs::create_dir(path).map_err(io_err)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(io_err)?;
+    }
+    let _ = mode;
+    Ok(())
+}
+
+/// Exclusively creates a new output file (never overwrites existing files or
+/// follows symlinks at the final component).
+fn write_new_file(path: &Path, data: &[u8], perm: u32) -> Result<(), String> {
+    #[cfg(unix)]
+    let mut f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(io_err)?
+    };
+    #[cfg(not(unix))]
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(io_err)?;
+
+    let res = (|| -> Result<(), String> {
+        f.write_all(data).map_err(io_err)?;
+        f.flush().map_err(io_err)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(perm))
+                .map_err(io_err)?;
+        }
+        let _ = perm;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    res
+}
+
+fn write_jsonl_new<T: serde::Serialize>(path: &Path, items: &[T]) -> Result<(), String> {
+    let mut buf = Vec::new();
+    for item in items {
+        let line = serde_json::to_vec(item).map_err(io_err)?;
+        buf.extend_from_slice(&line);
+        buf.push(b'\n');
+    }
+    write_new_file(path, &buf, 0o640)
+}
+
+pub fn write_replay_outputs(
+    out_dir: &str,
+    base: &ReplayResult,
+    compare: Option<(&ReplayResult, &ReplayDiff)>,
+) -> Result<(), String> {
+    let has_compare = compare.is_some();
+    let dir = Path::new(out_dir);
+    for &name in replay_target_filenames(has_compare) {
+        if fs::symlink_metadata(dir.join(name)).is_ok() {
+            return Err(format!(
+                "refusing to overwrite existing {} in {}; pass a fresh --out-dir",
+                name, out_dir
+            ));
+        }
+    }
+    ensure_dir_without_chmod_existing(dir, 0o750)?;
+    write_jsonl_new(&dir.join("decisions.jsonl"), &base.decisions)?;
+    write_jsonl_new(&dir.join("report-candidates.jsonl"), &base.candidates)?;
+    if let Some((cmp, diff)) = compare {
+        write_jsonl_new(&dir.join("compare-decisions.jsonl"), &cmp.decisions)?;
+        write_jsonl_new(&dir.join("compare-report-candidates.jsonl"), &cmp.candidates)?;
+        let diff_bytes = serde_json::to_vec_pretty(diff).map_err(io_err)?;
+        write_new_file(&dir.join("diff.json"), &diff_bytes, 0o640)?;
+    }
+    Ok(())
+}
+
+fn format_ts_ms(ts_ms: i64) -> String {
+    let nanos = (ts_ms as i128).saturating_mul(1_000_000);
+    OffsetDateTime::from_unix_timestamp_nanos(nanos)
+        .ok()
+        .and_then(|t| t.format(&Rfc3339).ok())
+        .unwrap_or_else(|| ts_ms.to_string())
+}
+
+fn replay_usage() {
+    logf("usage: caddy-abuseguard analyze replay [--config <path>] [--compare-config <path>] [--allowlist <path>] [--out-dir <dir>] [--json] [--log <file>...] [<file>...]");
+}
+
+#[derive(serde::Serialize)]
+struct ReplayCompareJson<'a> {
+    files: &'a [String],
+    base_stats: &'a PassStats,
+    compare_stats: &'a PassStats,
+    diff: &'a ReplayDiff,
+}
+
+fn run_replay_cli(args: &[String]) -> i32 {
+    let mut config_override = String::new();
+    let mut compare_config_path = String::new();
+    let mut allowlist_override = String::new();
+    let mut out_dir = String::new();
+    let mut json_out = false;
+    let mut log_paths: Vec<String> = Vec::new();
+    let mut positional_only = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if positional_only {
+            log_paths.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        let next_val = |idx: &mut usize, flag: &str| -> Result<String, i32> {
+            *idx += 1;
+            if *idx >= args.len() {
+                logf(&format!("analyze replay: missing value for {}", flag));
+                return Err(2);
+            }
+            Ok(args[*idx].clone())
+        };
+        match a {
+            "-h" | "--help" => {
+                replay_usage();
+                return 0;
+            }
+            "--" => positional_only = true,
+            "--json" => json_out = true,
+            "--config" => match next_val(&mut i, a) {
+                Ok(v) => config_override = v,
+                Err(code) => return code,
+            },
+            "--compare-config" => match next_val(&mut i, a) {
+                Ok(v) => compare_config_path = v,
+                Err(code) => return code,
+            },
+            "--allowlist" => match next_val(&mut i, a) {
+                Ok(v) => allowlist_override = v,
+                Err(code) => return code,
+            },
+            "--out-dir" => match next_val(&mut i, a) {
+                Ok(v) => out_dir = v,
+                Err(code) => return code,
+            },
+            "--log" => match next_val(&mut i, a) {
+                Ok(v) => log_paths.push(v),
+                Err(code) => return code,
+            },
+            _ if a.starts_with('-') => {
+                logf(&format!("analyze replay: unknown arg {:?}", a));
+                replay_usage();
+                return 2;
+            }
+            _ => log_paths.push(args[i].clone()),
+        }
+        i += 1;
+    }
+
+    if log_paths.is_empty() {
+        logf("analyze replay: specify at least one log file in rotated order");
+        replay_usage();
+        return 2;
+    }
+
+    let base_cfg = if !config_override.is_empty() {
+        match load_config_at(&config_override) {
+            Ok(c) => c,
+            Err(e) => {
+                logf(&format!("analyze replay: load config: {}", e));
+                return 1;
+            }
+        }
+    } else if !allowlist_override.is_empty() {
+        Config::default()
+    } else {
+        match load_config() {
+            Ok(c) => c,
+            Err(e) => {
+                logf(&format!("analyze replay: load config: {}", e));
+                return 1;
+            }
+        }
+    };
+
+    let compare_cfg = if !compare_config_path.is_empty() {
+        match load_config_at(&compare_config_path) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                logf(&format!("analyze replay: load compare config: {}", e));
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+
+    let allowlist_path = if !allowlist_override.is_empty() {
+        allowlist_override
+    } else {
+        base_cfg.allowlist_file.clone()
+    };
+
+    if !out_dir.is_empty() {
+        let mut forbidden: Vec<&str> = Vec::new();
+        if !base_cfg.paths.state_dir.is_empty() {
+            forbidden.push(base_cfg.paths.state_dir.as_str());
+        }
+        if let Some(ref cc) = compare_cfg {
+            if !cc.paths.state_dir.is_empty() {
+                forbidden.push(cc.paths.state_dir.as_str());
+            }
+        }
+        if let Err(e) = validate_replay_out_dir(&out_dir, &forbidden, compare_cfg.is_some()) {
+            logf(&format!("analyze replay: {}", e));
+            return 2;
+        }
+    }
+
+    if let Some(ref cc) = compare_cfg {
+        let (base_res, cmp_res, diff) = match replay_compare_files(
+            &base_cfg.analyzer,
+            &cc.analyzer,
+            &allowlist_path,
+            &log_paths,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                logf(&format!("analyze replay: {}", e));
+                return 1;
+            }
+        };
+        if !out_dir.is_empty() {
+            if let Err(e) = write_replay_outputs(&out_dir, &base_res, Some((&cmp_res, &diff))) {
+                logf(&format!("analyze replay: write out-dir: {}", e));
+                return 1;
+            }
+        }
+        if json_out {
+            let payload = ReplayCompareJson {
+                files: &log_paths,
+                base_stats: &base_res.stats,
+                compare_stats: &cmp_res.stats,
+                diff: &diff,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+            );
+        } else {
+            println!(
+                "Offline replay compare ({} file(s), {} lines, {} parsed events; single-pass shared input, isolated from production state):",
+                log_paths.len(),
+                base_res.stats.lines_read,
+                base_res.stats.events_parsed
+            );
+            println!("\nBase summary:");
+            print_summary_table(&diff.base_summary);
+            println!("\nCompare summary:");
+            print_summary_table(&diff.compare_summary);
+            println!(
+                "\nDiff: unchanged={}, added={}, removed={} (report_candidates: base={}, compare={})",
+                diff.unchanged_count,
+                diff.added.len(),
+                diff.removed.len(),
+                diff.base_report_candidates,
+                diff.compare_report_candidates
+            );
+            for d in &diff.added {
+                println!(
+                    "  + [{}] site={} ip={} rule={} tier={} ts={} id={}",
+                    d.action,
+                    d.site_id,
+                    d.ip,
+                    d.rule,
+                    d.tier,
+                    format_ts_ms(d.ts_ms),
+                    d.decision_id
+                );
+            }
+            for d in &diff.removed {
+                println!(
+                    "  - [{}] site={} ip={} rule={} tier={} ts={} id={}",
+                    d.action,
+                    d.site_id,
+                    d.ip,
+                    d.rule,
+                    d.tier,
+                    format_ts_ms(d.ts_ms),
+                    d.decision_id
+                );
+            }
+            if !out_dir.is_empty() {
+                println!("Replay outputs written to {}", out_dir);
+            }
+        }
+        return 0;
+    }
+
+    let base_res = match replay_files(&base_cfg.analyzer, &allowlist_path, &log_paths) {
+        Ok(r) => r,
+        Err(e) => {
+            logf(&format!("analyze replay: {}", e));
+            return 1;
+        }
+    };
+
+    if !out_dir.is_empty() {
+        if let Err(e) = write_replay_outputs(&out_dir, &base_res, None) {
+            logf(&format!("analyze replay: write out-dir: {}", e));
+            return 1;
+        }
+    }
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&base_res).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!(
+            "Offline replay ({} file(s), {} lines, {} parsed events, {} decisions, {} report candidates; isolated from production state):",
+            log_paths.len(),
+            base_res.stats.lines_read,
+            base_res.stats.events_parsed,
+            base_res.decisions.len(),
+            base_res.candidates.len()
+        );
+        print_summary_table(&base_res.summary);
+        if !out_dir.is_empty() {
+            println!("Replay outputs written to {}", out_dir);
+        }
+    }
+    0
+}
+
+#[derive(serde::Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct ExplainedDecision {
+    pub decision_id: String,
+    pub site_id: String,
+    pub ip: String,
+    pub ts_ms: i64,
+    pub ts_utc: String,
+    pub rule: String,
+    pub rule_description: String,
+    pub mode: String,
+    pub action: String,
+    pub tier: String,
+    pub offense_count: u32,
+    pub sim_ban_until_ms: i64,
+    pub sim_ban_until_utc: Option<String>,
+    pub old_decision: String,
+    pub truncated_by_old: bool,
+    pub old_jail_enforced: Option<bool>,
+    pub enforcement_evidence: String,
+    pub enforcement_evidence_source: String,
+    pub human_label: String,
+    pub label_source: String,
+    pub report_candidate: Option<ReportCandidateRecord>,
+    pub window_evidence_status: String,
+    pub window_evidence: Option<RuleEvidence>,
+}
+
+fn rule_description(rule: &str) -> &'static str {
+    match rule {
+        "d1a" => "confirmed_trap same-protocol >= 5 in 600s",
+        "d1b" => "confirmed_trap cross-protocol (H1+H2) >= 5 in 600s",
+        "d2_1" => "trap60 >= 1 AND 404 >= 10 AND 404/(404+good) >= 70% AND span >= 30s in 60s",
+        "d2_2" => "404 >= 25 AND 404/(404+good) >= 80% AND span >= 30s in 60s",
+        "d3" => "write 401/403 >= 12 AND write_ok/(write_ok+auth_fail) < 10% AND span >= 30s in 120s",
+        "d4" => "429 >= 15 AND span >= 30s in 60s",
+        "d5" => "bad_host >= 8 AND span >= 10s in 600s (host scope)",
+        "old_web_probe" => {
+            "legacy caddy_abuseguard_probe=web-probe same-protocol >= 5 in 600s (log-inferred)"
+        }
+        _ => "unknown rule",
+    }
+}
+
+pub struct ExplainQuery<'a> {
+    pub decisions_path: &'a str,
+    pub allow_missing_decisions: bool,
+    pub labels_path: &'a str,
+    pub candidates_path: &'a str,
+    pub allow_missing_candidates: bool,
+    pub ip: Option<IpAddr>,
+    pub decision_id: Option<&'a str>,
+    pub replay_logs: &'a [String],
+    pub replay_cfg: Option<&'a AnalyzerCfg>,
+    pub allowlist_path: &'a str,
+}
+
+pub fn explain_decisions(q: &ExplainQuery<'_>) -> Result<Vec<ExplainedDecision>, String> {
+    if q.ip.is_none() && q.decision_id.is_none() {
+        return Err("explain requires --ip <IP> or --decision-id <ID>".to_string());
+    }
+    // Stream decisions line-by-line and retain only matching records.
+    let mut matched: Vec<(usize, DecisionRecord)> = Vec::new();
+    let mut idx = 0usize;
+    for_each_decision_record(q.decisions_path, q.allow_missing_decisions, |r| {
+        let cur_idx = idx;
+        idx += 1;
+        if let Some(target_ip) = q.ip {
+            if canon_ip(&r.ip) != Some(target_ip) {
+                return;
+            }
+        }
+        if let Some(target_id) = q.decision_id {
+            if r.decision_id != target_id {
+                return;
+            }
+        }
+        matched.push((cur_idx, r));
+    })?;
+    matched.sort_by_key(|(idx, r)| (r.ts_ms, *idx));
+
+    if matched.is_empty() {
+        // Still validate an explicitly passed --candidates path so typos fail loudly.
+        if !q.allow_missing_candidates {
+            let _ = load_candidates_filtered(q.candidates_path, false, &HashSet::new())?;
+        }
+        return Ok(Vec::new());
+    }
+    let matched_ids: HashSet<String> = matched.iter().map(|(_, r)| r.decision_id.clone()).collect();
+    let labels = load_label_overrides_filtered(q.labels_path, Some(&matched_ids));
+    let candidates = load_candidates_filtered(
+        q.candidates_path,
+        q.allow_missing_candidates,
+        &matched_ids,
+    )?;
+
+    let mut ev_by_id: HashMap<String, RuleEvidence> = HashMap::new();
+    let mut ev_by_exact: HashMap<(String, String, String, String, i64), RuleEvidence> =
+        HashMap::new();
+    let mut ev_by_trigger: HashMap<(String, String, String, i64), RuleEvidence> = HashMap::new();
+    let has_replay_logs = !q.replay_logs.is_empty();
+    if has_replay_logs && !matched.is_empty() {
+        let default_cfg = AnalyzerCfg::default();
+        let cfg = q.replay_cfg.unwrap_or(&default_cfg);
+        let (rep, evs) = replay_files_inner(cfg, q.allowlist_path, q.replay_logs, true)?;
+        for (d, ev_opt) in rep.decisions.into_iter().zip(evs.into_iter()) {
+            if let Some(ev) = ev_opt {
+                ev_by_id.entry(d.decision_id).or_insert_with(|| ev.clone());
+                ev_by_exact
+                    .entry((
+                        d.site_id.clone(),
+                        d.ip.clone(),
+                        d.rule.clone(),
+                        d.action.clone(),
+                        d.ts_ms,
+                    ))
+                    .or_insert_with(|| ev.clone());
+                ev_by_trigger
+                    .entry((d.site_id, d.ip, d.rule, d.ts_ms))
+                    .or_insert(ev);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(matched.len());
+    for (_, r) in matched {
+        let (human_label, label_source) = match labels.get(&r.decision_id) {
+            Some(l) => (l.clone(), "labels.jsonl".to_string()),
+            None => (r.human_label.clone(), "decision_record".to_string()),
+        };
+        let (enforcement_evidence, enforcement_evidence_source) = match r.old_jail_enforced {
+            Some(true) => (
+                "enforced".to_string(),
+                "decision_record.old_jail_enforced".to_string(),
+            ),
+            Some(false) => (
+                "not_enforced".to_string(),
+                "decision_record.old_jail_enforced".to_string(),
+            ),
+            None => (
+                "none_recorded".to_string(),
+                "decision_record.old_jail_enforced (live jail not queried)".to_string(),
+            ),
+        };
+        let (window_evidence_status, window_evidence) = if !has_replay_logs {
+            ("not_recorded".to_string(), None)
+        } else {
+            let found = ev_by_id
+                .get(&r.decision_id)
+                .or_else(|| {
+                    ev_by_exact.get(&(
+                        r.site_id.clone(),
+                        r.ip.clone(),
+                        r.rule.clone(),
+                        r.action.clone(),
+                        r.ts_ms,
+                    ))
+                })
+                .or_else(|| {
+                    ev_by_trigger.get(&(
+                        r.site_id.clone(),
+                        r.ip.clone(),
+                        r.rule.clone(),
+                        r.ts_ms,
+                    ))
+                })
+                .cloned();
+            match found {
+                Some(ev) => ("replayed".to_string(), Some(ev)),
+                None => ("not_found_in_logs".to_string(), None),
+            }
+        };
+        let sim_ban_until_utc = if r.sim_ban_until_ms > 0 {
+            Some(format_ts_ms(r.sim_ban_until_ms))
+        } else {
+            None
+        };
+        let report_candidate = candidates.get(&r.decision_id).cloned();
+        out.push(ExplainedDecision {
+            ts_utc: format_ts_ms(r.ts_ms),
+            rule_description: rule_description(&r.rule).to_string(),
+            decision_id: r.decision_id,
+            site_id: r.site_id,
+            ip: r.ip,
+            ts_ms: r.ts_ms,
+            rule: r.rule,
+            mode: r.mode,
+            action: r.action,
+            tier: r.tier,
+            offense_count: r.offense_count,
+            sim_ban_until_ms: r.sim_ban_until_ms,
+            sim_ban_until_utc,
+            old_decision: r.old_decision,
+            truncated_by_old: r.truncated_by_old,
+            old_jail_enforced: r.old_jail_enforced,
+            enforcement_evidence,
+            enforcement_evidence_source,
+            human_label,
+            label_source,
+            report_candidate,
+            window_evidence_status,
+            window_evidence,
+        });
+    }
+    Ok(out)
+}
+
+fn default_candidates_path_for_decisions(decisions_path: &str) -> String {
+    let p = Path::new(decisions_path);
+    let cand_name = if p.file_name().and_then(|n| n.to_str()) == Some("compare-decisions.jsonl") {
+        "compare-report-candidates.jsonl"
+    } else {
+        "report-candidates.jsonl"
+    };
+    p.parent()
+        .map(|d| d.join(cand_name).to_string_lossy().to_string())
+        .unwrap_or_else(|| cand_name.to_string())
+}
+
+fn explain_usage() {
+    logf("usage: caddy-abuseguard analyze explain (--ip <IP> | --decision-id <ID>) [--config <path>] [--decisions <path>] [--labels <path>] [--candidates <path>] [--allowlist <path>] [--log <file>...] [--json]");
+}
+
+fn run_explain_cli(args: &[String]) -> i32 {
+    let mut ip_raw = String::new();
+    let mut decision_id = String::new();
+    let mut config_override = String::new();
+    let mut decisions_override = String::new();
+    let mut labels_override = String::new();
+    let mut candidates_override = String::new();
+    let mut allowlist_override = String::new();
+    let mut replay_logs: Vec<String> = Vec::new();
+    let mut json_out = false;
+    let mut positional_only = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if positional_only {
+            replay_logs.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        let next_val = |idx: &mut usize, flag: &str| -> Result<String, i32> {
+            *idx += 1;
+            if *idx >= args.len() {
+                logf(&format!("analyze explain: missing value for {}", flag));
+                return Err(2);
+            }
+            Ok(args[*idx].clone())
+        };
+        match a {
+            "-h" | "--help" => {
+                explain_usage();
+                return 0;
+            }
+            "--" => positional_only = true,
+            "--json" => json_out = true,
+            "--ip" => match next_val(&mut i, a) {
+                Ok(v) => ip_raw = v,
+                Err(code) => return code,
+            },
+            "--decision-id" => match next_val(&mut i, a) {
+                Ok(v) => decision_id = v,
+                Err(code) => return code,
+            },
+            "--config" => match next_val(&mut i, a) {
+                Ok(v) => config_override = v,
+                Err(code) => return code,
+            },
+            "--decisions" => match next_val(&mut i, a) {
+                Ok(v) => decisions_override = v,
+                Err(code) => return code,
+            },
+            "--labels" => match next_val(&mut i, a) {
+                Ok(v) => labels_override = v,
+                Err(code) => return code,
+            },
+            "--candidates" => match next_val(&mut i, a) {
+                Ok(v) => candidates_override = v,
+                Err(code) => return code,
+            },
+            "--allowlist" => match next_val(&mut i, a) {
+                Ok(v) => allowlist_override = v,
+                Err(code) => return code,
+            },
+            "--log" => match next_val(&mut i, a) {
+                Ok(v) => replay_logs.push(v),
+                Err(code) => return code,
+            },
+            _ if a.starts_with('-') => {
+                logf(&format!("analyze explain: unknown arg {:?}", a));
+                explain_usage();
+                return 2;
+            }
+            _ => replay_logs.push(args[i].clone()),
+        }
+        i += 1;
+    }
+
+    let ip_filter = if ip_raw.is_empty() {
+        None
+    } else {
+        match canon_ip(ip_raw.trim()) {
+            Some(ip) => Some(ip),
+            None => {
+                logf(&format!("analyze explain: invalid --ip {:?}", ip_raw));
+                return 2;
+            }
+        }
+    };
+    let id_filter = if decision_id.is_empty() {
+        None
+    } else {
+        Some(decision_id.as_str())
+    };
+    if ip_filter.is_none() && id_filter.is_none() {
+        logf("analyze explain: specify --ip <IP> and/or --decision-id <ID>");
+        explain_usage();
+        return 2;
+    }
+
+    let cfg_opt = if !config_override.is_empty() {
+        match load_config_at(&config_override) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                logf(&format!("analyze explain: load config: {}", e));
+                return 1;
+            }
+        }
+    } else if !decisions_override.is_empty() {
+        None
+    } else {
+        match load_config() {
+            Ok(c) => Some(c),
+            Err(e) => {
+                logf(&format!("analyze explain: load config: {}", e));
+                return 1;
+            }
+        }
+    };
+
+    let (decisions_path, allow_missing_decisions, labels_path, candidates_path, allowlist_path) =
+        if let Some(ref cfg) = cfg_opt {
+            let p = AnalyzePaths::from_config(cfg);
+            let explicit_decs = !decisions_override.is_empty();
+            let decs = if explicit_decs {
+                decisions_override.clone()
+            } else {
+                p.decisions_path
+            };
+            let lbls = if !labels_override.is_empty() {
+                labels_override.clone()
+            } else if explicit_decs {
+                Path::new(&decs)
+                    .parent()
+                    .map(|d| d.join("labels.jsonl").to_string_lossy().to_string())
+                    .unwrap_or_default()
+            } else {
+                p.labels_path
+            };
+            let cands = if !candidates_override.is_empty() {
+                candidates_override.clone()
+            } else if explicit_decs {
+                default_candidates_path_for_decisions(&decs)
+            } else {
+                p.candidates_path
+            };
+            let allow = if !allowlist_override.is_empty() {
+                allowlist_override.clone()
+            } else {
+                p.allowlist_path
+            };
+            (decs, !explicit_decs, lbls, cands, allow)
+        } else {
+            let decs = decisions_override.clone();
+            let dir = Path::new(&decs).parent();
+            let lbls = if !labels_override.is_empty() {
+                labels_override.clone()
+            } else {
+                dir.map(|d| d.join("labels.jsonl").to_string_lossy().to_string())
+                    .unwrap_or_default()
+            };
+            let cands = if !candidates_override.is_empty() {
+                candidates_override.clone()
+            } else {
+                default_candidates_path_for_decisions(&decs)
+            };
+            (decs, false, lbls, cands, allowlist_override.clone())
+        };
+
+    let allow_missing_candidates = candidates_override.is_empty();
+    let query = ExplainQuery {
+        decisions_path: &decisions_path,
+        allow_missing_decisions,
+        labels_path: &labels_path,
+        candidates_path: &candidates_path,
+        allow_missing_candidates,
+        ip: ip_filter,
+        decision_id: id_filter,
+        replay_logs: &replay_logs,
+        replay_cfg: cfg_opt.as_ref().map(|c| &c.analyzer),
+        allowlist_path: &allowlist_path,
+    };
+
+    let explained = match explain_decisions(&query) {
+        Ok(v) => v,
+        Err(e) => {
+            logf(&format!("analyze explain: {}", e));
+            return 1;
+        }
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&explained).unwrap_or_else(|_| "[]".to_string())
+        );
+        return 0;
+    }
+
+    if explained.is_empty() {
+        println!("No matching decision records found (read-only).");
+        return 0;
+    }
+
+    println!("Found {} matching decision(s) (read-only):", explained.len());
+    for (idx, item) in explained.iter().enumerate() {
+        let site_note = match item.site_id.as_str() {
+            HOST_SCOPE_SITE_ID => " (host-scoped)",
+            UNATTRIBUTED_SITE_ID => " (unattributed)",
+            _ => "",
+        };
+        let jail_desc = match item.old_jail_enforced {
+            Some(true) => "enforced (old_jail_enforced=true)",
+            Some(false) => "not_enforced (old_jail_enforced=false)",
+            None => "无实际执行证据 (old_jail_enforced=null，仅日志推算，未查询实时 jail)",
+        };
+        println!("\n[{}] decision_id: {}", idx + 1, item.decision_id);
+        println!("    site_id:     {}{}", item.site_id, site_note);
+        println!("    ip:          {}", item.ip);
+        println!("    time:        {} (ts_ms={})", item.ts_utc, item.ts_ms);
+        println!("    rule:        {} ({})", item.rule, item.rule_description);
+        println!(
+            "    shadow:      mode={} action={} tier={} offenses={} sim_ban_until={}",
+            item.mode,
+            item.action,
+            item.tier,
+            item.offense_count,
+            item.sim_ban_until_utc.as_deref().unwrap_or("none")
+        );
+        println!(
+            "    legacy:      old_decision={} truncated_by_old={}",
+            item.old_decision, item.truncated_by_old
+        );
+        println!(
+            "    enforcement: {} [source: {}]",
+            jail_desc, item.enforcement_evidence_source
+        );
+        println!(
+            "    label:       {} [source: {}]",
+            item.human_label, item.label_source
+        );
+        match &item.report_candidate {
+            Some(c) => println!(
+                "    candidate:   present (profile={} transport={} review_status={})",
+                c.profile, c.transport, c.review_status
+            ),
+            None => println!("    candidate:   none"),
+        }
+        match &item.window_evidence {
+            Some(ev) => println!("    window:      {}", ev.summary),
+            None if item.window_evidence_status == "not_found_in_logs" => {
+                println!("    window:      未记录 (provided --log files did not reproduce this decision)")
+            }
+            None => println!(
+                "    window:      未记录 (historical record does not store window metrics; pass --log <files...> to recompute)"
+            ),
+        }
+    }
+    if explained.len() > 1 && id_filter.is_none() {
+        println!("\nTip: pass --decision-id <id> to inspect a single decision.");
+    }
+    0
 }
 
 #[cfg(test)]
@@ -3550,6 +5295,818 @@ mod tests {
             1,
             "retried tick must recover the missing report candidate"
         );
+    }
+
+    // --- offline isolated replay & read-only explain tests -------------------
+
+    #[test]
+    fn replay_cross_file_is_repeatable_and_matches_empty_state_once_baseline() {
+        let dir = TempDir::new("analyze-replay-parity");
+        let allow = dir.join("whitelist");
+        fs::write(&allow, "198.51.100.250\n").unwrap();
+
+        let mk_line = |ts: f64, ip: &str, site: &str, trap: &str, status: &str, old_probe: &str| {
+            format!(
+                "{{\"ts\":{:.3},\"client_ip\":\"{}\",\"proto\":\"HTTP/1.1\",\"caddy_abuseguard_site\":\"protected\",\"caddy_abuseguard_probe\":\"{}\",\"site_id\":\"{}\",\"source_kind\":\"direct\",\"trap\":\"{}\",\"bad_host\":\"\",\"method_class\":\"safe\",\"status_class\":\"{}\"}}\n",
+                ts, ip, old_probe, site, trap, status
+            )
+        };
+
+        // File 1: first 3/5 confirmed_trap hits for D1a + first 15/25 404 hits for D2-2 + allowlisted IP noise.
+        let mut f1 = String::new();
+        for i in 0..3 {
+            f1.push_str(&mk_line(
+                1_700_000_000.0 + i as f64 * 10.0,
+                "198.51.100.201",
+                "s_site0001",
+                "confirmed_trap",
+                "404",
+                "web-probe",
+            ));
+        }
+        for i in 0..15 {
+            f1.push_str(&mk_line(
+                1_700_000_000.0 + i as f64 * 1.5,
+                "198.51.100.202",
+                "s_site0002",
+                "none",
+                "404",
+                "",
+            ));
+        }
+        for i in 0..5 {
+            f1.push_str(&mk_line(
+                1_700_000_000.0 + i as f64,
+                "198.51.100.250",
+                "s_site0001",
+                "confirmed_trap",
+                "404",
+                "web-probe",
+            ));
+        }
+
+        // File 2: remaining 2/5 confirmed_trap hits + remaining 10/25 404 hits (both windows cross file boundary!).
+        let mut f2 = String::new();
+        for i in 3..5 {
+            f2.push_str(&mk_line(
+                1_700_000_000.0 + i as f64 * 10.0,
+                "198.51.100.201",
+                "s_site0001",
+                "confirmed_trap",
+                "404",
+                "web-probe",
+            ));
+        }
+        for i in 15..25 {
+            f2.push_str(&mk_line(
+                1_700_000_000.0 + i as f64 * 1.5, // ends at +36.0s (>=30s)
+                "198.51.100.202",
+                "s_site0002",
+                "none",
+                "404",
+                "",
+            ));
+        }
+
+        let log1 = dir.join("access.json.1");
+        let log2 = dir.join("access.json");
+        let combined = dir.join("combined.json");
+        fs::write(&log1, &f1).unwrap();
+        fs::write(&log2, &f2).unwrap();
+        fs::write(&combined, format!("{}{}", f1, f2)).unwrap();
+
+        let mut cfg = base_cfg();
+        cfg.d2_pure_enabled = true;
+
+        let files = vec![
+            log1.to_string_lossy().to_string(),
+            log2.to_string_lossy().to_string(),
+        ];
+        let allow_s = allow.to_string_lossy().to_string();
+
+        // Acceptance #1: repeating replay on the same files/order/config is identical,
+        // and cross-file windows trigger both D1a and D2-2.
+        let r1 = replay_files(&cfg, &allow_s, &files).unwrap();
+        let r2 = replay_files(&cfg, &allow_s, &files).unwrap();
+        assert_eq!(r1.decisions, r2.decisions);
+        assert_eq!(r1.candidates, r2.candidates);
+        assert_eq!(r1.summary, r2.summary);
+        assert_eq!(r1.stats, r2.stats);
+        assert_eq!(r1.decisions.len(), 2);
+        assert_eq!(r1.decisions[0].rule, "d1a");
+        assert_eq!(r1.decisions[0].site_id, "s_site0001");
+        assert_eq!(r1.decisions[1].rule, "d2_2");
+        assert_eq!(r1.decisions[1].site_id, "s_site0002");
+        assert_eq!(r1.candidates.len(), 1);
+        assert_eq!(r1.stats.skipped_allowlisted, 5);
+
+        // Acceptance #2: matches empty-state --once baseline on the combined stream.
+        let once_dir = TempDir::new("analyze-once-baseline");
+        let once_paths = AnalyzePaths {
+            log_path: combined.to_string_lossy().to_string(),
+            state_path: once_dir.join("analyzer-state.json").to_string_lossy().to_string(),
+            decisions_path: once_dir.join("decisions.jsonl").to_string_lossy().to_string(),
+            candidates_path: once_dir
+                .join("report-candidates.jsonl")
+                .to_string_lossy()
+                .to_string(),
+            labels_path: once_dir.join("labels.jsonl").to_string_lossy().to_string(),
+            lock_path: once_dir.join(".analyze.lock").to_string_lossy().to_string(),
+            allowlist_path: allow_s.clone(),
+        };
+        let once_stats = run_once(&cfg, &once_paths).unwrap();
+        let mut once_decs = Vec::new();
+        for_each_decision_record(&once_paths.decisions_path, false, |r| once_decs.push(r)).unwrap();
+        assert_eq!(once_stats, r1.stats);
+        assert_eq!(once_decs.len(), r1.decisions.len());
+
+        let sem = |d: &DecisionRecord| {
+            (
+                d.site_id.clone(),
+                d.ip.clone(),
+                d.rule.clone(),
+                d.action.clone(),
+                d.tier.clone(),
+                d.offense_count,
+                d.ts_ms,
+                d.sim_ban_until_ms,
+                d.old_decision.clone(),
+                d.old_jail_enforced,
+                d.truncated_by_old,
+            )
+        };
+        for (a, b) in once_decs.iter().zip(r1.decisions.iter()) {
+            assert_eq!(sem(a), sem(b), "cross-file replay must match --once semantics");
+        }
+
+        // Single-file replay on the exact same file matches --once including decision_id.
+        let single_res =
+            replay_files(&cfg, &allow_s, &[combined.to_string_lossy().to_string()]).unwrap();
+        assert_eq!(single_res.decisions, once_decs);
+
+        // Cross-copy diff (new files / distinct inodes) shows zero added/removed.
+        let copy1 = dir.join("copy1.json");
+        let copy2 = dir.join("copy2.json");
+        fs::write(&copy1, &f1).unwrap();
+        fs::write(&copy2, &f2).unwrap();
+        let copy_res = replay_files(
+            &cfg,
+            &allow_s,
+            &[
+                copy1.to_string_lossy().to_string(),
+                copy2.to_string_lossy().to_string(),
+            ],
+        )
+        .unwrap();
+        let copy_diff = diff_replay_results(&r1, &copy_res);
+        assert!(copy_diff.added.is_empty());
+        assert!(copy_diff.removed.is_empty());
+        assert_eq!(copy_diff.unchanged_count, 2);
+    }
+
+    #[test]
+    fn replay_compare_config_diff_and_production_state_isolation() {
+        let dir = TempDir::new("analyze-replay-iso");
+        let prod_dir = dir.join("prod-state");
+        fs::create_dir_all(&prod_dir).unwrap();
+        let allow = dir.join("whitelist");
+        fs::write(&allow, "").unwrap();
+
+        // Pre-populate production files that MUST remain untouched byte-for-byte.
+        let prod_state = prod_dir.join("analyzer-state.json");
+        let prod_decs = prod_dir.join("decisions.jsonl");
+        let prod_cands = prod_dir.join("report-candidates.jsonl");
+        let prod_state_bytes = b"{\"version\":1,\"cursor\":{\"inode\":999,\"offset\":12345}}\n";
+        let prod_decs_bytes = b"{\"sentinel\":\"prod-decisions-must-not-change\"}\n";
+        let prod_cands_bytes = b"{\"sentinel\":\"prod-candidates-must-not-change\"}\n";
+        fs::write(&prod_state, prod_state_bytes).unwrap();
+        fs::write(&prod_decs, prod_decs_bytes).unwrap();
+        fs::write(&prod_cands, prod_cands_bytes).unwrap();
+
+        // Build a log where IP triggers D2-2 (25x 404 over 36s) AND 60s later triggers D1a (5x trap).
+        // With d2_pure_enabled=false: D2-2 is observe_only, then D1a fires shadow_ban + candidate.
+        // With d2_pure_enabled=true:  D2-2 becomes shadow_ban (15m), suppressing the later D1a!
+        let log = dir.join("hist.json");
+        let mut content = String::new();
+        for i in 0..25 {
+            content.push_str(&format!(
+                "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.210\",\"proto\":\"HTTP/2.0\",\"caddy_abuseguard_site\":\"protected\",\"site_id\":\"s_diff0001\",\"source_kind\":\"direct\",\"trap\":\"none\",\"method_class\":\"safe\",\"status_class\":\"404\"}}\n",
+                1_700_000_000.0 + i as f64 * 1.5
+            ));
+        }
+        for i in 0..5 {
+            content.push_str(&format!(
+                "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.210\",\"proto\":\"HTTP/1.1\",\"caddy_abuseguard_site\":\"protected\",\"caddy_abuseguard_probe\":\"web-probe\",\"site_id\":\"s_diff0001\",\"source_kind\":\"direct\",\"trap\":\"confirmed_trap\",\"method_class\":\"safe\",\"status_class\":\"404\"}}\n",
+                1_700_000_100.0 + i as f64 * 2.0
+            ));
+        }
+        fs::write(&log, &content).unwrap();
+
+        let base_cfg_path = dir.join("base.json");
+        let cmp_cfg_path = dir.join("cmp.json");
+        fs::write(
+            &base_cfg_path,
+            serde_json::json!({
+                "allowlist_file": allow.to_string_lossy(),
+                "paths": { "state_dir": prod_dir.to_string_lossy() },
+                "analyzer": { "mode": "shadow", "d2_pure_enabled": false }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &cmp_cfg_path,
+            serde_json::json!({
+                "allowlist_file": allow.to_string_lossy(),
+                "paths": { "state_dir": prod_dir.to_string_lossy() },
+                "analyzer": { "mode": "shadow", "d2_pure_enabled": true }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Guardrail: out-dir pointing to prod_dir (or dir with analyzer-state.json) is rejected.
+        assert!(validate_replay_out_dir(
+            prod_dir.to_str().unwrap(),
+            &[prod_dir.to_str().unwrap()],
+            true,
+        )
+        .is_err());
+
+        // Run through the actual CLI entrypoint into an isolated out-dir.
+        let out_dir = dir.join("replay-out");
+        let code = run(&[
+            "replay".to_string(),
+            "--config".to_string(),
+            base_cfg_path.to_string_lossy().to_string(),
+            "--compare-config".to_string(),
+            cmp_cfg_path.to_string_lossy().to_string(),
+            "--out-dir".to_string(),
+            out_dir.to_string_lossy().to_string(),
+            "--json".to_string(),
+            log.to_string_lossy().to_string(),
+        ]);
+        assert_eq!(code, 0);
+
+        // Verify diff.json captured newly added d2_2 shadow_ban and disappeared observe_only + d1a.
+        let diff_v: serde_json::Value =
+            serde_json::from_slice(&fs::read(out_dir.join("diff.json")).unwrap()).unwrap();
+        let added = diff_v["added"].as_array().unwrap();
+        let removed = diff_v["removed"].as_array().unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0]["rule"], "d2_2");
+        assert_eq!(added[0]["action"], "shadow_ban");
+        assert_eq!(removed.len(), 2);
+        assert!(removed.iter().any(|r| r["rule"] == "d2_2" && r["action"] == "observe_only"));
+        assert!(removed.iter().any(|r| r["rule"] == "d1a" && r["action"] == "shadow_ban"));
+        assert_eq!(diff_v["base_report_candidates"], 1);
+        assert_eq!(diff_v["compare_report_candidates"], 0);
+
+        // Replay out-dir must never create analyzer-state.json or .analyze.lock.
+        assert!(!out_dir.join("analyzer-state.json").exists());
+        assert!(!out_dir.join(".analyze.lock").exists());
+
+        // Production files and lock must be completely untouched.
+        assert_eq!(fs::read(&prod_state).unwrap(), prod_state_bytes);
+        assert_eq!(fs::read(&prod_decs).unwrap(), prod_decs_bytes);
+        assert_eq!(fs::read(&prod_cands).unwrap(), prod_cands_bytes);
+        assert!(!prod_dir.join(".analyze.lock").exists());
+
+        // Corrupt allowlist fails safe in replay.
+        let bad_allow = dir.join("bad-whitelist");
+        fs::write(&bad_allow, "not-an-ip\n").unwrap();
+        assert!(replay_files(
+            &base_cfg(),
+            bad_allow.to_str().unwrap(),
+            &[log.to_string_lossy().to_string()]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn explain_readonly_covers_old_only_new_ban_multi_site_and_log_window_evidence() {
+        let dir = TempDir::new("analyze-explain");
+        let allow = dir.join("whitelist");
+        fs::write(&allow, "").unwrap();
+        let log1 = dir.join("access.1.json");
+        let log2 = dir.join("access.2.json");
+
+        // Build raw logs containing:
+        // 1) IP 198.51.100.220 on site s_oldonly1: 5x candidate trap + web-probe -> old_only_inferred
+        // 2) IP 198.51.100.221 on site s_site_aaa: 5x confirmed_trap -> d1a shadow_ban + report candidate
+        // 3) SAME IP 198.51.100.221 on site s_site_bbb: 10x 404 + 1x confirmed_trap + 2x 200 -> d2_1 shadow_ban
+        let mut l1 = String::new();
+        for i in 0..5 {
+            l1.push_str(&format!(
+                "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.220\",\"proto\":\"HTTP/1.1\",\"caddy_abuseguard_site\":\"protected\",\"caddy_abuseguard_probe\":\"web-probe\",\"site_id\":\"s_oldonly1\",\"source_kind\":\"direct\",\"trap\":\"candidate\",\"method_class\":\"safe\",\"status_class\":\"2xx\"}}\n",
+                1_700_000_000.0 + i as f64 * 2.0
+            ));
+        }
+        for i in 0..3 {
+            l1.push_str(&format!(
+                "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.221\",\"proto\":\"HTTP/2.0\",\"caddy_abuseguard_site\":\"protected\",\"caddy_abuseguard_probe\":\"web-probe\",\"site_id\":\"s_site_aaa\",\"source_kind\":\"direct\",\"trap\":\"confirmed_trap\",\"method_class\":\"safe\",\"status_class\":\"404\"}}\n",
+                1_700_000_020.0 + i as f64 * 3.0
+            ));
+        }
+
+        let mut l2 = String::new();
+        for i in 3..5 {
+            l2.push_str(&format!(
+                "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.221\",\"proto\":\"HTTP/2.0\",\"caddy_abuseguard_site\":\"protected\",\"caddy_abuseguard_probe\":\"web-probe\",\"site_id\":\"s_site_aaa\",\"source_kind\":\"direct\",\"trap\":\"confirmed_trap\",\"method_class\":\"safe\",\"status_class\":\"404\"}}\n",
+                1_700_000_020.0 + i as f64 * 3.0
+            ));
+        }
+        // Same IP on second site s_site_bbb triggers d2_1 (10x 404 over 36s + 2x 200 + 1x trap60 -> 10/12 = 83.3% >= 70%).
+        for i in 0..2 {
+            l2.push_str(&format!(
+                "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.221\",\"proto\":\"HTTP/1.1\",\"caddy_abuseguard_site\":\"protected\",\"site_id\":\"s_site_bbb\",\"source_kind\":\"direct\",\"trap\":\"none\",\"method_class\":\"safe\",\"status_class\":\"2xx\"}}\n",
+                1_700_000_100.0 + i as f64 * 1.0
+            ));
+        }
+        for i in 0..10 {
+            l2.push_str(&format!(
+                "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.221\",\"proto\":\"HTTP/1.1\",\"caddy_abuseguard_site\":\"protected\",\"site_id\":\"s_site_bbb\",\"source_kind\":\"direct\",\"trap\":\"none\",\"method_class\":\"safe\",\"status_class\":\"404\"}}\n",
+                1_700_000_100.0 + i as f64 * 4.0
+            ));
+        }
+        l2.push_str(&format!(
+            "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.221\",\"proto\":\"HTTP/1.1\",\"caddy_abuseguard_site\":\"protected\",\"site_id\":\"s_site_bbb\",\"source_kind\":\"direct\",\"trap\":\"confirmed_trap\",\"method_class\":\"safe\",\"status_class\":\"404\"}}\n",
+            1_700_000_138.0
+        ));
+
+        fs::write(&log1, &l1).unwrap();
+        fs::write(&log2, &l2).unwrap();
+
+        let logs = vec![
+            log1.to_string_lossy().to_string(),
+            log2.to_string_lossy().to_string(),
+        ];
+        let rep = replay_files(&base_cfg(), allow.to_str().unwrap(), &logs).unwrap();
+        assert_eq!(rep.decisions.len(), 3);
+
+        let decs_path = dir.join("decisions.jsonl");
+        let cands_path = dir.join("report-candidates.jsonl");
+        let labels_path = dir.join("labels.jsonl");
+        write_jsonl_new(&decs_path, &rep.decisions).unwrap();
+        write_jsonl_new(&cands_path, &rep.candidates).unwrap();
+        // Label only the s_site_bbb decision as benign; s_site_aaa remains unknown.
+        let bbb_id = rep
+            .decisions
+            .iter()
+            .find(|d| d.site_id == "s_site_bbb")
+            .unwrap()
+            .decision_id
+            .clone();
+        append_jsonl(
+            labels_path.to_str().unwrap(),
+            &LabelEntry {
+                decision_id: bbb_id.clone(),
+                human_label: "benign".to_string(),
+            },
+        )
+        .unwrap();
+
+        // Append one record carrying explicit old_jail_enforced=true before snapshotting files.
+        let mut enforced_rec = rep.decisions[0].clone();
+        enforced_rec.decision_id = "enforced_rec_id_00000001".to_string();
+        enforced_rec.ip = "198.51.100.229".to_string();
+        enforced_rec.old_jail_enforced = Some(true);
+        append_jsonl(decs_path.to_str().unwrap(), &enforced_rec).unwrap();
+
+        let allow_before = fs::read(&allow).unwrap();
+        let decs_before = fs::read(&decs_path).unwrap();
+        let labels_before = fs::read(&labels_path).unwrap();
+
+        // 1) Old-only inferred record without --log: window_evidence is not_recorded, enforcement is none_recorded.
+        let old_res = explain_decisions(&ExplainQuery {
+            decisions_path: decs_path.to_str().unwrap(),
+            allow_missing_decisions: false,
+            labels_path: labels_path.to_str().unwrap(),
+            candidates_path: cands_path.to_str().unwrap(),
+            allow_missing_candidates: false,
+            ip: canon_ip("198.51.100.220"),
+            decision_id: None,
+            replay_logs: &[],
+            replay_cfg: None,
+            allowlist_path: allow.to_str().unwrap(),
+        })
+        .unwrap();
+        assert_eq!(old_res.len(), 1);
+        assert_eq!(old_res[0].site_id, "s_oldonly1");
+        assert_eq!(old_res[0].rule, "old_web_probe");
+        assert_eq!(old_res[0].action, "old_only_inferred");
+        assert_eq!(old_res[0].old_decision, "inferred_web_probe");
+        assert_eq!(old_res[0].old_jail_enforced, None);
+        assert_eq!(old_res[0].enforcement_evidence, "none_recorded");
+        assert_eq!(old_res[0].window_evidence_status, "not_recorded");
+        assert_eq!(old_res[0].window_evidence, None);
+
+        // 1b) Same old_only_inferred record WITH --log: recomputes legacy 5/600s window & span.
+        let old_with_log = explain_decisions(&ExplainQuery {
+            decisions_path: decs_path.to_str().unwrap(),
+            allow_missing_decisions: false,
+            labels_path: labels_path.to_str().unwrap(),
+            candidates_path: cands_path.to_str().unwrap(),
+            allow_missing_candidates: false,
+            ip: canon_ip("198.51.100.220"),
+            decision_id: None,
+            replay_logs: &logs,
+            replay_cfg: Some(&base_cfg()),
+            allowlist_path: allow.to_str().unwrap(),
+        })
+        .unwrap();
+        assert_eq!(old_with_log.len(), 1);
+        assert_eq!(old_with_log[0].window_evidence_status, "replayed");
+        let old_ev = old_with_log[0].window_evidence.as_ref().unwrap();
+        assert_eq!(old_ev.count, 5);
+        assert_eq!(old_ev.span_ms, 8_000);
+
+        // 1c) Explicit old_jail_enforced=true record shows enforcement evidence + not_found_in_logs when absent from --log.
+        let enf_res = explain_decisions(&ExplainQuery {
+            decisions_path: decs_path.to_str().unwrap(),
+            allow_missing_decisions: false,
+            labels_path: labels_path.to_str().unwrap(),
+            candidates_path: cands_path.to_str().unwrap(),
+            allow_missing_candidates: false,
+            ip: None,
+            decision_id: Some("enforced_rec_id_00000001"),
+            replay_logs: &logs,
+            replay_cfg: Some(&base_cfg()),
+            allowlist_path: allow.to_str().unwrap(),
+        })
+        .unwrap();
+        assert_eq!(enf_res.len(), 1);
+        assert_eq!(enf_res[0].old_jail_enforced, Some(true));
+        assert_eq!(enf_res[0].enforcement_evidence, "enforced");
+        assert_eq!(enf_res[0].window_evidence_status, "not_found_in_logs");
+        assert_eq!(enf_res[0].window_evidence, None);
+
+        // 2) Same IP across two sites via IPv4-mapped IPv6 form + --log replay evidence.
+        let multi_res = explain_decisions(&ExplainQuery {
+            decisions_path: decs_path.to_str().unwrap(),
+            allow_missing_decisions: false,
+            labels_path: labels_path.to_str().unwrap(),
+            candidates_path: cands_path.to_str().unwrap(),
+            allow_missing_candidates: false,
+            ip: canon_ip("::ffff:198.51.100.221"),
+            decision_id: None,
+            replay_logs: &logs,
+            replay_cfg: Some(&base_cfg()),
+            allowlist_path: allow.to_str().unwrap(),
+        })
+        .unwrap();
+        assert_eq!(multi_res.len(), 2);
+        assert_eq!(multi_res[0].site_id, "s_site_aaa");
+        assert_eq!(multi_res[0].rule, "d1a");
+        assert_eq!(multi_res[0].action, "shadow_ban");
+        assert_eq!(multi_res[0].human_label, "unknown");
+        assert_eq!(multi_res[0].label_source, "decision_record");
+        assert!(multi_res[0].report_candidate.is_some());
+        let ev0 = multi_res[0].window_evidence.as_ref().unwrap();
+        assert_eq!(ev0.count, 5);
+        assert_eq!(ev0.span_ms, 12_000);
+
+        assert_eq!(multi_res[1].site_id, "s_site_bbb");
+        assert_eq!(multi_res[1].rule, "d2_1");
+        assert_eq!(multi_res[1].action, "shadow_ban");
+        assert_eq!(multi_res[1].human_label, "benign");
+        assert_eq!(multi_res[1].label_source, "labels.jsonl");
+        assert!(multi_res[1].report_candidate.is_none());
+        let ev1 = multi_res[1].window_evidence.as_ref().unwrap();
+        assert_eq!(ev1.count, 10);
+        assert_eq!(ev1.denominator, Some(12)); // 10x 404 + 2x 200
+        assert_eq!(ev1.trap_count, Some(1));
+        assert_eq!(ev1.span_ms, 36_000);
+
+        // 3) Select exact single decision by --decision-id + replay from COPIED logs (different inode).
+        let copy1 = dir.join("copied.1.json");
+        let copy2 = dir.join("copied.2.json");
+        fs::write(&copy1, &l1).unwrap();
+        fs::write(&copy2, &l2).unwrap();
+        let single_res = explain_decisions(&ExplainQuery {
+            decisions_path: decs_path.to_str().unwrap(),
+            allow_missing_decisions: false,
+            labels_path: labels_path.to_str().unwrap(),
+            candidates_path: cands_path.to_str().unwrap(),
+            allow_missing_candidates: false,
+            ip: None,
+            decision_id: Some(&bbb_id),
+            replay_logs: &[
+                copy1.to_string_lossy().to_string(),
+                copy2.to_string_lossy().to_string(),
+            ],
+            replay_cfg: Some(&base_cfg()),
+            allowlist_path: allow.to_str().unwrap(),
+        })
+        .unwrap();
+        assert_eq!(single_res.len(), 1);
+        assert_eq!(single_res[0].decision_id, bbb_id);
+        assert_eq!(single_res[0].window_evidence_status, "replayed");
+        assert_eq!(single_res[0].window_evidence.as_ref().unwrap().denominator, Some(12));
+
+        // 4) Strict read-only check: allowlist, decisions, labels unchanged.
+        assert_eq!(fs::read(&allow).unwrap(), allow_before);
+        assert_eq!(fs::read(&decs_path).unwrap(), decs_before);
+        assert_eq!(fs::read(&labels_path).unwrap(), labels_before);
+    }
+
+    #[test]
+    fn replay_outdir_preserves_existing_dir_mode_and_refuses_clobbering_archive() {
+        let dir = TempDir::new("analyze-replay-archive");
+        let allow = dir.join("whitelist");
+        fs::write(&allow, "").unwrap();
+        let log = dir.join("access.json");
+        let mut content = String::new();
+        for i in 0..5 {
+            content.push_str(&format!(
+                "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.231\",\"proto\":\"HTTP/1.1\",\"caddy_abuseguard_site\":\"protected\",\"site_id\":\"s_arch0001\",\"source_kind\":\"direct\",\"trap\":\"confirmed_trap\",\"method_class\":\"safe\",\"status_class\":\"404\"}}\n",
+                1_700_000_000.0 + i as f64
+            ));
+        }
+        fs::write(&log, &content).unwrap();
+
+        // Archive directory holding ONLY decisions.jsonl (no analyzer-state.json) with custom mode 0700.
+        let archive_dir = dir.join("archive-only");
+        fs::create_dir_all(&archive_dir).unwrap();
+        let archived_decs = archive_dir.join("decisions.jsonl");
+        let archived_bytes = b"{\"sentinel\":\"historical-archive-must-not-be-overwritten\"}\n";
+        fs::write(&archived_decs, archived_bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&archive_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let rc = run(&[
+            "replay".to_string(),
+            "--allowlist".to_string(),
+            allow.to_string_lossy().to_string(),
+            "--out-dir".to_string(),
+            archive_dir.to_string_lossy().to_string(),
+            log.to_string_lossy().to_string(),
+        ]);
+        assert_eq!(rc, 2, "archive dir with existing decisions.jsonl must be rejected");
+        assert_eq!(fs::read(&archived_decs).unwrap(), archived_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&archive_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "existing archive dir permissions must stay unchanged");
+        }
+
+        // Pre-existing EMPTY directory with mode 0755 must succeed WITHOUT changing its mode.
+        let empty_existing = dir.join("existing-empty");
+        fs::create_dir_all(&empty_existing).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&empty_existing, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let rc2 = run(&[
+            "replay".to_string(),
+            "--allowlist".to_string(),
+            allow.to_string_lossy().to_string(),
+            "--out-dir".to_string(),
+            empty_existing.to_string_lossy().to_string(),
+            log.to_string_lossy().to_string(),
+        ]);
+        assert_eq!(rc2, 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&empty_existing).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "pre-existing empty out-dir mode must not be chmodded");
+        }
+
+        // Second run into the same out-dir must refuse overwriting the generated artifacts.
+        let rc3 = run(&[
+            "replay".to_string(),
+            "--allowlist".to_string(),
+            allow.to_string_lossy().to_string(),
+            "--out-dir".to_string(),
+            empty_existing.to_string_lossy().to_string(),
+            log.to_string_lossy().to_string(),
+        ]);
+        assert_eq!(rc3, 2, "second run must not silently clobber existing replay outputs");
+    }
+
+    #[test]
+    fn replay_compare_single_pass_has_zero_diff_under_concurrent_log_appends() {
+        let dir = TempDir::new("analyze-replay-lockstep");
+        let allow = dir.join("whitelist");
+        fs::write(&allow, "").unwrap();
+        let log = dir.join("live-access.json");
+
+        let mut initial = String::new();
+        for i in 0..200 {
+            initial.push_str(&format!(
+                "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.232\",\"proto\":\"HTTP/2.0\",\"caddy_abuseguard_site\":\"protected\",\"site_id\":\"s_live0001\",\"source_kind\":\"direct\",\"trap\":\"none\",\"method_class\":\"safe\",\"status_class\":\"2xx\"}}\n",
+                1_700_000_000.0 + i as f64 * 0.1
+            ));
+        }
+        fs::write(&log, &initial).unwrap();
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let log_bg = log.clone();
+        let writer = std::thread::spawn(move || {
+            let mut n = 0usize;
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) && n < 50 {
+                if let Ok(mut f) = open_append_mode(log_bg.to_str().unwrap(), 0o640) {
+                    let line = format!(
+                        "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.233\",\"proto\":\"HTTP/1.1\",\"caddy_abuseguard_site\":\"protected\",\"site_id\":\"s_live0001\",\"source_kind\":\"direct\",\"trap\":\"confirmed_trap\",\"method_class\":\"safe\",\"status_class\":\"404\"}}\n",
+                        1_700_000_500.0 + n as f64
+                    );
+                    let _ = f.write_all(line.as_bytes());
+                    let _ = f.flush();
+                }
+                n += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        });
+
+        let cfg = base_cfg();
+        let (base_res, cmp_res, diff) = replay_compare_files(
+            &cfg,
+            &cfg,
+            allow.to_str().unwrap(),
+            &[log.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+
+        assert_eq!(base_res.stats, cmp_res.stats);
+        assert_eq!(base_res.decisions, cmp_res.decisions);
+        assert_eq!(base_res.candidates, cmp_res.candidates);
+        assert!(diff.added.is_empty(), "identical configs must never have false added diffs");
+        assert!(diff.removed.is_empty(), "identical configs must never have false removed diffs");
+    }
+
+    #[test]
+    fn explain_pairs_compare_decisions_with_compare_candidates_and_formats_straddling_bounds() {
+        let dir = TempDir::new("analyze-explain-p2");
+        let allow = dir.join("whitelist");
+        fs::write(&allow, "").unwrap();
+
+        // Reversed pair: base has d2_pure=true (0 candidates), compare has d2_pure=false (1 candidate).
+        let log = dir.join("pair.json");
+        let mut content = String::new();
+        for i in 0..25 {
+            content.push_str(&format!(
+                "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.240\",\"proto\":\"HTTP/2.0\",\"caddy_abuseguard_site\":\"protected\",\"site_id\":\"s_pair0001\",\"source_kind\":\"direct\",\"trap\":\"none\",\"method_class\":\"safe\",\"status_class\":\"404\"}}\n",
+                1_700_000_000.0 + i as f64 * 1.5
+            ));
+        }
+        for i in 0..5 {
+            content.push_str(&format!(
+                "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.240\",\"proto\":\"HTTP/1.1\",\"caddy_abuseguard_site\":\"protected\",\"site_id\":\"s_pair0001\",\"source_kind\":\"direct\",\"trap\":\"confirmed_trap\",\"method_class\":\"safe\",\"status_class\":\"404\"}}\n",
+                1_700_000_100.0 + i as f64 * 2.0
+            ));
+        }
+        fs::write(&log, &content).unwrap();
+
+        let mut base_c = base_cfg();
+        base_c.d2_pure_enabled = true;
+        let cmp_c = base_cfg(); // d2_pure_enabled = false
+
+        let (base_res, cmp_res, diff) = replay_compare_files(
+            &base_c,
+            &cmp_c,
+            allow.to_str().unwrap(),
+            &[log.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        assert_eq!(base_res.candidates.len(), 0);
+        assert_eq!(cmp_res.candidates.len(), 1);
+
+        let out_dir = dir.join("pair-out");
+        write_replay_outputs(out_dir.to_str().unwrap(), &base_res, Some((&cmp_res, &diff))).unwrap();
+        let cmp_decs = out_dir.join("compare-decisions.jsonl");
+        let default_cands = default_candidates_path_for_decisions(cmp_decs.to_str().unwrap());
+        assert!(default_cands.ends_with("compare-report-candidates.jsonl"));
+        assert!(default_candidates_path_for_decisions(
+            out_dir.join("decisions.jsonl").to_str().unwrap()
+        )
+        .ends_with("report-candidates.jsonl"));
+
+        let d1a_id = cmp_res
+            .decisions
+            .iter()
+            .find(|d| d.rule == "d1a")
+            .unwrap()
+            .decision_id
+            .clone();
+        let explained_cmp = explain_decisions(&ExplainQuery {
+            decisions_path: cmp_decs.to_str().unwrap(),
+            allow_missing_decisions: false,
+            labels_path: "",
+            candidates_path: &default_cands,
+            allow_missing_candidates: true,
+            ip: None,
+            decision_id: Some(&d1a_id),
+            replay_logs: &[],
+            replay_cfg: None,
+            allowlist_path: allow.to_str().unwrap(),
+        })
+        .unwrap();
+        assert_eq!(explained_cmp.len(), 1);
+        assert!(
+            explained_cmp[0].report_candidate.is_some(),
+            "compare-decisions.jsonl must pair with compare-report-candidates.jsonl"
+        );
+
+        // Explicit missing --candidates must error non-zero instead of falsely reporting `none`.
+        let missing_cands = out_dir.join("does-not-exist.jsonl");
+        let err = explain_decisions(&ExplainQuery {
+            decisions_path: cmp_decs.to_str().unwrap(),
+            allow_missing_decisions: false,
+            labels_path: "",
+            candidates_path: missing_cands.to_str().unwrap(),
+            allow_missing_candidates: false,
+            ip: None,
+            decision_id: Some(&d1a_id),
+            replay_logs: &[],
+            replay_cfg: None,
+            allowlist_path: allow.to_str().unwrap(),
+        });
+        assert!(err.is_err(), "explicit missing --candidates must return Err");
+        let cli_err_rc = run(&[
+            "explain".to_string(),
+            "--decision-id".to_string(),
+            d1a_id.clone(),
+            "--decisions".to_string(),
+            cmp_decs.to_string_lossy().to_string(),
+            "--candidates".to_string(),
+            missing_cands.to_string_lossy().to_string(),
+        ]);
+        assert_eq!(
+            cli_err_rc, 1,
+            "CLI explain with missing explicit --candidates must exit 1"
+        );
+        // Existing readable empty --candidates succeeds and reports none.
+        let cli_ok_rc = run(&[
+            "explain".to_string(),
+            "--decision-id".to_string(),
+            d1a_id,
+            "--decisions".to_string(),
+            cmp_decs.to_string_lossy().to_string(),
+            "--candidates".to_string(),
+            out_dir.join("report-candidates.jsonl").to_string_lossy().to_string(),
+        ]);
+        assert_eq!(cli_ok_rc, 0);
+
+        // Straddling-bucket sample for D2-2: 3x 404 + 3x 2xx in [1,2,4]s, then 21x 404 in
+        // [30.0..58.0]s (max 24 < 25 before 60s), then 3x 404 at [61.0, 61.5, 62.5]s.
+        // At t=62.5s window (2.5, 62.5]: nf=[25..26], good=[1..2], span=[58.5..60.0]s -> guaranteed
+        // fire with strictly conservative bounds (min != max).
+        let straddle_log = dir.join("straddle.json");
+        let mut s_buf = String::new();
+        for s in [1.0, 2.0, 4.0] {
+            s_buf.push_str(&format!(
+                "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.241\",\"proto\":\"HTTP/2.0\",\"caddy_abuseguard_site\":\"protected\",\"site_id\":\"s_strad001\",\"source_kind\":\"direct\",\"trap\":\"none\",\"method_class\":\"safe\",\"status_class\":\"404\"}}\n",
+                1_700_000_000.0 + s
+            ));
+            s_buf.push_str(&format!(
+                "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.241\",\"proto\":\"HTTP/2.0\",\"caddy_abuseguard_site\":\"protected\",\"site_id\":\"s_strad001\",\"source_kind\":\"direct\",\"trap\":\"none\",\"method_class\":\"safe\",\"status_class\":\"2xx\"}}\n",
+                1_700_000_000.0 + s
+            ));
+        }
+        for i in 0..21 {
+            s_buf.push_str(&format!(
+                "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.241\",\"proto\":\"HTTP/2.0\",\"caddy_abuseguard_site\":\"protected\",\"site_id\":\"s_strad001\",\"source_kind\":\"direct\",\"trap\":\"none\",\"method_class\":\"safe\",\"status_class\":\"404\"}}\n",
+                1_700_000_030.0 + i as f64 * 1.4
+            ));
+        }
+        for s in [61.0, 61.5, 62.5] {
+            s_buf.push_str(&format!(
+                "{{\"ts\":{:.3},\"client_ip\":\"198.51.100.241\",\"proto\":\"HTTP/2.0\",\"caddy_abuseguard_site\":\"protected\",\"site_id\":\"s_strad001\",\"source_kind\":\"direct\",\"trap\":\"none\",\"method_class\":\"safe\",\"status_class\":\"404\"}}\n",
+                1_700_000_000.0 + s
+            ));
+        }
+        fs::write(&straddle_log, &s_buf).unwrap();
+
+        let (s_rep, s_evs) = replay_files_inner(
+            &base_c,
+            allow.to_str().unwrap(),
+            &[straddle_log.to_string_lossy().to_string()],
+            true,
+        )
+        .unwrap();
+        assert_eq!(s_rep.decisions.len(), 1);
+        assert_eq!(s_rep.decisions[0].rule, "d2_2");
+        assert_eq!(s_rep.decisions[0].ts_ms, 1_700_000_062_500);
+        let ev = s_evs[0].as_ref().unwrap();
+        assert!(ev.is_conservative_bound, "straddling window must flag conservative bounds");
+        assert_eq!(ev.count, 25);
+        assert_eq!(ev.count_max, Some(26));
+        assert_eq!(ev.good_count_min, Some(1));
+        assert_eq!(ev.good_count, Some(2));
+        assert!(ev.span_ms < ev.span_max_ms.unwrap());
+        assert!(ev.summary.contains("25..26"), "summary={}", ev.summary);
+        assert!(ev.summary.contains("1..2"), "summary={}", ev.summary);
+        assert!(ev.summary.contains("conservative ratio>="), "summary={}", ev.summary);
+        assert!(ev.summary.contains("[conservative bounds]"), "summary={}", ev.summary);
     }
 }
 

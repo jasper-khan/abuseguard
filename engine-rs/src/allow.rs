@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+#[derive(Clone)]
 pub struct Cidr {
     ip: IpAddr,
     prefix: u8,
@@ -127,6 +128,7 @@ pub fn parse_allowlist_entry(value: &str) -> Result<AllowEntry, String> {
     }
 }
 
+#[derive(Clone)]
 pub struct Allowlist {
     ips: Vec<IpAddr>,
     nets: Vec<Cidr>,
