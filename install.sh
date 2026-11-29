@@ -1384,11 +1384,96 @@ if ! id abuseguard >/dev/null 2>&1; then
 	log "创建系统用户 'abuseguard'"
 	useradd --system --user-group --shell /usr/sbin/nologin abuseguard
 fi
+ensure_abuseguard_not_in_caddy_group() {
+	local groups
+	getent group caddy >/dev/null 2>&1 || return 0
+	groups="$(id -Gn abuseguard 2>/dev/null)" || die "无法查询用户 abuseguard 的所属组。"
+	case " $groups " in
+		*" caddy "*)
+			gpasswd -d abuseguard caddy >/dev/null 2>&1 \
+				|| deluser abuseguard caddy >/dev/null 2>&1 \
+				|| true
+			;;
+	esac
+	groups="$(id -Gn abuseguard 2>/dev/null)" || die "无法复核用户 abuseguard 的所属组。"
+	case " $groups " in
+		*" caddy "*)
+			die "无法将用户 abuseguard 移出 caddy 组（/etc/caddy/.env 仅应对 caddy 组可读）；请修复 /etc/group 后重试。"
+			;;
+	esac
+}
+
+# Repair $LOG_DIR (setgid 2750 caddy:abuseguard) and managed access log files
+# (0640 caddy:abuseguard) using O_NOFOLLOW + fstat(S_ISREG, nlink==1) +
+# fchown/fchmod on open file descriptors so symlinks, hardlinks, or TOCTOU
+# swaps inside the caddy-writable log directory can never redirect root writes.
+repair_caddy_log_permissions() {
+	local dir="$1" mode="${2:-all}"
+	perl -e '
+		use strict;
+		use warnings;
+		use Fcntl qw(O_RDONLY O_CREAT O_NOFOLLOW O_NONBLOCK O_DIRECTORY :mode);
+
+		my ($dir, $mode) = @ARGV;
+		my $uid = getpwnam("caddy");
+		my $gid = getgrnam("abuseguard");
+		die "missing caddy user or abuseguard group\n" unless defined $uid && defined $gid;
+
+		if (!lstat($dir)) {
+			mkdir($dir, 0750) or die "mkdir $dir: $!\n";
+		}
+		sysopen(my $dfh, $dir, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
+			or die "unsafe log dir $dir: $!\n";
+		my @dst = stat($dfh) or die "fstat $dir: $!\n";
+		S_ISDIR($dst[2]) or die "not a directory: $dir\n";
+		chown($uid, $gid, $dfh) == 1 or die "fchown $dir: $!\n";
+		chmod(02750, $dfh) == 1 or die "fchmod $dir: $!\n";
+		if ($mode eq "dir-only") {
+			close($dfh);
+			exit 0;
+		}
+
+		my $main = "$dir/abuseguard-access.json";
+		sysopen(my $mfh, $main, O_RDONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0640)
+			or die "unsafe main log $main: $!\n";
+		my @mst = stat($mfh) or die "fstat $main: $!\n";
+		(S_ISREG($mst[2]) && $mst[3] == 1)
+			or die "unsafe main log $main (not a single-link regular file)\n";
+		chown($uid, $gid, $mfh) == 1 or die "fchown $main: $!\n";
+		chmod(0640, $mfh) == 1 or die "fchmod $main: $!\n";
+		close($mfh);
+
+		opendir(my $dh, $dir) or die "opendir $dir: $!\n";
+		while (defined(my $name = readdir($dh))) {
+			next if $name eq "abuseguard-access.json";
+			next unless $name =~ /^abuseguard-access(?:-[0-9T.:-]+(?:-size)?)?\.json(?:\.[0-9]+)?(?:\.gz)?$/;
+			my $path = "$dir/$name";
+			my $fh;
+			if (!sysopen($fh, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) {
+				warn "skipping unsafe rotated log $path: $!\n";
+				next;
+			}
+			my @st = stat($fh);
+			if (!@st || !S_ISREG($st[2]) || $st[3] != 1) {
+				warn "skipping non-regular or hardlinked rotated log $path\n";
+				close($fh);
+				next;
+			}
+			if (chown($uid, $gid, $fh) != 1 || chmod(0640, $fh) != 1) {
+				warn "failed to repair permissions on $path: $!\n";
+			}
+			close($fh);
+		}
+		closedir($dh);
+		close($dfh);
+	' -- "$dir" "$mode" || die "无法安全修复 Caddy 日志权限：$dir"
+}
+
 # Never add abuseguard to the `caddy` group (that group owns /etc/caddy/.env
 # containing CF_API_TOKEN). Caddy log access is granted exclusively via the
 # setgid `caddy:abuseguard` ownership on $LOG_DIR instead.
 if [ "$PROXY_MODE" = caddy ]; then
-	gpasswd -d abuseguard caddy >/dev/null 2>&1 || true
+	ensure_abuseguard_not_in_caddy_group
 elif getent group adm >/dev/null 2>&1; then
 	usermod -aG adm abuseguard >/dev/null 2>&1 || warn "警告：无法将 abuseguard 加入 adm 日志读组。"
 fi
@@ -1397,9 +1482,7 @@ fi
 install -d -m 0755 "$LIBEXEC_DIR"
 if [ "$PROXY_MODE" = caddy ]; then
 	install -d -m 0755 "$CADDY_ETC"
-	install -d -m 2750 -o caddy -g abuseguard "$LOG_DIR"
-	chown caddy:abuseguard "$LOG_DIR"
-	chmod 2750 "$LOG_DIR"
+	repair_caddy_log_permissions "$LOG_DIR" dir-only
 fi
 install -d -m 0750 -o root -g abuseguard "$CONF_DIR"
 install -d -m 0750 -o abuseguard -g abuseguard "$STATE_DIR" "$REPORTS_DIR"
@@ -2082,16 +2165,8 @@ migrate_caddy_sites "$caddy_migration_source"
 
 # Root-side Caddy validation above may create the access log first. Always
 # repair ownership/mode to caddy:abuseguard 0640 (matching setgid $LOG_DIR)
-# without truncating an existing log, and keep rotated log files readable by
-# the zero-capability analyzer without adding abuseguard to the caddy group.
-[ -e "$LOG_DIR/abuseguard-access.json" ] || install -m 0640 -o caddy -g abuseguard /dev/null "$LOG_DIR/abuseguard-access.json"
-chown caddy:abuseguard "$LOG_DIR"
-chmod 2750 "$LOG_DIR"
-for logf in "$LOG_DIR"/abuseguard-access*.json*; do
-	[ -e "$logf" ] || continue
-	chown caddy:abuseguard "$logf"
-	chmod 0640 "$logf"
-done
+# without truncating an existing log or following symlinks/hardlinks.
+repair_caddy_log_permissions "$LOG_DIR" all
 else
 	setup_nginx_proxy
 fi

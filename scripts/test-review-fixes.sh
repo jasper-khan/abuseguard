@@ -90,6 +90,7 @@ extract_function install_release_binary "$ROOT/install.sh" >> "$FUNCTIONS"
 extract_function latest_release_tag "$ROOT/install.sh" >> "$FUNCTIONS"
 extract_function release_asset "$ROOT/install.sh" >> "$FUNCTIONS"
 extract_function migrate_default_intel_max_entries "$ROOT/install.sh" >> "$FUNCTIONS"
+extract_function ensure_abuseguard_not_in_caddy_group "$ROOT/install.sh" >> "$FUNCTIONS"
 # shellcheck disable=SC1090
 source "$FUNCTIONS"
 log() { :; }
@@ -580,6 +581,26 @@ if command -v jq >/dev/null 2>&1; then
 	migrate_default_intel_max_entries "$CONF_TEST/config.json" "$ROOT/assets/config/config.json.template"
 	[ "$(jq -r '.intel.max_entries' "$CONF_TEST/config.json")" = "120000" ] \
 		|| fail "custom intel.source_url had its max_entries overwritten"
+fi
+
+# Removing abuseguard from the caddy group must fail loudly if membership persists.
+(
+	die() { echo "$*" >&2; exit 1; }
+	getent() { return 0; }
+	id() { printf 'abuseguard\n'; }
+	gpasswd() { return 1; }
+	deluser() { return 1; }
+	ensure_abuseguard_not_in_caddy_group
+) || fail "ensure_abuseguard_not_in_caddy_group failed when already absent"
+if (
+	die() { echo "$*" >&2; exit 1; }
+	getent() { return 0; }
+	id() { printf 'abuseguard caddy\n'; }
+	gpasswd() { return 1; }
+	deluser() { return 1; }
+	ensure_abuseguard_not_in_caddy_group
+) >/dev/null 2>&1; then
+	fail "ensure_abuseguard_not_in_caddy_group silently ignored persistent caddy membership"
 fi
 
 echo "review fix tests: pass"
