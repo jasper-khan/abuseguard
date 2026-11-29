@@ -12,7 +12,8 @@
 	log_append caddy_abuseguard_site protected
 
 	# Tag scans for well-known sensitive paths as probes (probe jails read this).
-	@caddy_abuseguard_probe path /.env /.env/* /.git /.git/* /phpmyadmin /phpmyadmin/* /vendor/phpunit /vendor/phpunit/* /cgi-bin /cgi-bin/*
+	# /phpmyadmin is intentionally excluded: legitimate deployments serve 200s under it.
+	@caddy_abuseguard_probe path /.env /.env/* /.git /.git/* /vendor/phpunit /vendor/phpunit/* /cgi-bin /cgi-bin/*
 	log_append @caddy_abuseguard_probe caddy_abuseguard_probe web-probe
 
 	log caddy_abuseguard {

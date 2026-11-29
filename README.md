@@ -138,12 +138,12 @@ Nginx 后端使用发行版 `nginx` 服务、`certbot` 与 `certbot-dns-cloudfla
 
 | Jail | 触发条件 | 阈值 | 封禁对象 |
 | --- | --- | --- | --- |
-| `caddy-rate-local` | 对受保护站点的任意请求 | 60 秒内 120 次 | 任意非白名单 IP（仅本地封禁；面板手动封禁也写入此 jail） |
+| `caddy-rate-local` | 仅手动封禁（不自动按请求量触发） | 手动执行 | 面板/CLI 指定的非白名单单 IP（仅本地封禁，不上报） |
 | `caddy-probe-h1` | 用 HTTP/1.1 扫描敏感路径 | 10 分钟内 5 次 | 任意非白名单 IP + 加入上报队列 |
 | `caddy-probe-h2` | 用 HTTP/2 扫描敏感路径 | 10 分钟内 5 次 | 任意非白名单 IP + 加入上报队列 |
 | `sshd`（安装时启用） | SSH 认证失败 | 沿用该 jail 的实际阈值 | 任意非白名单 IP + 加入上报队列 |
 
-三个 Web jail 与 `sshd` 的封禁时长均为 90 天，使用相同的全端口、全协议封禁动作；`sshd` 沿用系统原有的日志来源、后端和检测阈值，未自定义时采用 fail2ban 的默认值。白名单 IP（`/etc/caddy-abuseguard/whitelist`）永不被 AbuseGuard 封禁或上报；手动封禁也检查白名单，只接受单个 IPv4/IPv6 地址；白名单仍支持 CIDR 网段。各 jail 独立记录封禁，某个 jail 解封不会撤销其他 jail 仍有效的封禁；面板解封会遍历所有 jail。情报拦截不经过 jail，命中名单的源 IP 由独立的内核集合直接丢弃（见「威胁情报」）。「敏感路径」= `/.env`、`/.git`、`/phpmyadmin`、`/vendor/phpunit`、`/cgi-bin`（及其子路径）。
+三个 Web jail 与 `sshd` 的封禁时长均为 90 天，使用相同的全端口、全协议封禁动作；`sshd` 沿用系统原有的日志来源、后端和检测阈值，未自定义时采用 fail2ban 的默认值。白名单 IP（`/etc/caddy-abuseguard/whitelist`）永不被 AbuseGuard 封禁或上报；手动封禁也检查白名单，只接受单个 IPv4/IPv6 地址；白名单仍支持 CIDR 网段。各 jail 独立记录封禁，某个 jail 解封不会撤销其他 jail 仍有效的封禁；面板解封会遍历所有 jail。从旧版升级时，`caddy-rate-local` 中已有的存量封禁会保留原到期时间（不会自动批量清空，以免误删有效手动封禁）；若其中存在此前被旧请求速率规则误封的正常访客，可用 `sudo fail2ban-client status caddy-rate-local` 核查，并在面板「防火墙 → IP 访问控制」或用 `sudo fail2ban-client set caddy-rate-local unbanip <IP>` 按单个 IP 解封。情报拦截不经过 jail，命中名单的源 IP 由独立的内核集合直接丢弃（见「威胁情报」）。「敏感路径」= `/.env`、`/.git`、`/vendor/phpunit`、`/cgi-bin`（及其子路径；已移除 `/phpmyadmin` 以避免误伤合法部署）。
 
 首次生成的 Caddy 配置只启用 HTTP/1.1 和 HTTP/2；Nginx 站点只监听 443 并启用 HTTP/1.1 与 HTTP/2。两者都不监听 HTTP/3，UDP/443 可供其他服务使用。全入口封禁只针对被封禁的源 IP，不占用任何端口。
 

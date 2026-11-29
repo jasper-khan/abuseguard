@@ -10,7 +10,10 @@
 # no per-request ignorecommand and no intel-only jail: the kernel intel set
 # decides feed enforcement, and these jails enforce behaviour only.
 #
-# Manual bans from the panel land in caddy-rate-local (drop-only, no report).
+# Manual bans from the panel/CLI land in caddy-rate-local (drop-only, no
+# report). Its filter is intentionally non-matching so normal request volume
+# never triggers automatic 90-day bans; logpath stays aligned with the backend
+# access log so fail2ban-rs and installer checks keep working unchanged.
 
 [caddy-rate-local]
 enabled       = true
@@ -20,9 +23,7 @@ bantime       = 90d
 filter        = caddy-abuseguard-any
 logpath       = /var/log/caddy/abuseguard-access.json
 datepattern   = "ts":{EPOCH}
-# 120 req / 60s: leaves headroom for a real visitor's first page load (static
-# assets, SPA bundles, XHR bursts) while still catching obvious flooding.
-maxretry      = 120
+maxretry      = 1
 findtime      = 60s
 action        = caddy-abuseguard-drop
 

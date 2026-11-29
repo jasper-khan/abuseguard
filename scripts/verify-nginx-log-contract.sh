@@ -317,6 +317,19 @@ read -r _ _ <<<"$(req "$TRUSTED_SRC" "$TRUSTED_DST" '/?token=QUERYSECRET' \
 read -r _ _ <<<"$(req "$TRUSTED_SRC" "$TRUSTED_DST" '/.ENV' \
 	--http1.1 -H 'CF-Connecting-IP: 203.0.113.91')"
 
+# Legitimate /phpmyadmin assets returning 200 must NOT be tagged as probes on
+# either HTTP/1.1 or HTTP/2.
+for pma_path in /phpmyadmin /phpmyadmin/index.php /phpmyadmin/js/app.js \
+	/phpmyadmin/themes/pmahomme/css/theme.css /phpmyadmin/favicon.ico; do
+	read -r _ pma_code <<<"$(req "$TRUSTED_SRC" "$TRUSTED_DST" "$pma_path" \
+		--http1.1 -H 'CF-Connecting-IP: 203.0.113.92')"
+	[ "$pma_code" = 200 ] || fail "legitimate phpMyAdmin h1 path $pma_path returned HTTP $pma_code"
+	read -r v pma_code <<<"$(req "$TRUSTED_SRC" "$TRUSTED_DST" "$pma_path" \
+		--http2 -H 'CF-Connecting-IP: 203.0.113.92')"
+	[ "$v" = 2 ] && [ "$pma_code" = 200 ] \
+		|| fail "legitimate phpMyAdmin h2 path $pma_path returned HTTP/$v $pma_code"
+done
+
 # TLS SNI is case-insensitive (RFC 6066) while $ssl_server_name keeps client
 # case. Mixed case must reach the site; a wrong Host or missing SNI must still
 # get the Caddy-compatible 404.
@@ -426,27 +439,57 @@ for secret in QUERYSECRET HEADERSECRET PRIVATESECRET BODYSECRET '/.env'; do
 	if grep -q -- "$secret" "$LOG"; then fail "privacy leak in access log: $secret"; fi
 done
 probes="$(jq -s '[.[] | select(.caddy_abuseguard_probe == "web-probe")] | length' "$LOG")"
-[ "$probes" -ge 3 ] || fail "expected at least 3 tagged probes, got $probes"
+[ "$probes" -eq 4 ] || fail "expected exactly 4 tagged probes (3 h1 + 1 h2 /.env), got $probes"
 jq -s -e 'any(.[]; .client_ip == "203.0.113.91" and .caddy_abuseguard_probe == "web-probe")' \
 	"$LOG" >/dev/null || fail 'mixed-case probe path was not tagged web-probe'
-ok 'trusted/untrusted header behaviour, IPv6 trust, and privacy fields hold'
+jq -s -e '
+	([.[] | select(.client_ip == "203.0.113.92")] | length == 10) and
+	([.[] | select(.client_ip == "203.0.113.92" and .caddy_abuseguard_probe != "")] | length == 0)
+' "$LOG" >/dev/null || fail 'legitimate 200 /phpmyadmin requests were unexpectedly tagged as probes'
+ok 'trusted/untrusted header behaviour, IPv6 trust, non-probe /phpmyadmin, and privacy fields hold'
 
 # --- real fail2ban filters against the real log ----------------------------
-check_filter() {
-	local name="$1" min="$2" out n
-	out="$(fail2ban-regex --datepattern '"ts":{EPOCH}' "$LOG" "$FILTER_DIR/$name" 2>&1)" \
-		|| fail "fail2ban-regex failed for $name"
-	n="$(printf '%s' "$out" | sed -n 's/^Success, the total number of match is \([0-9]*\).*/\1/p' | head -1)"
+extract_match_count() {
+	local out="$1" n
+	n="$(printf '%s\n' "$out" | sed -n 's/^Success, the total number of match is \([0-9][0-9]*\).*/\1/p' | head -1)"
 	[ -n "$n" ] || n="$(printf '%s\n' "$out" | awk '$1=="Lines:" {for (i=2;i<NF;i++) if ($i=="matched,") {print $(i-1); exit}}')"
-	if [ -z "$n" ] || [ "$n" -lt "$min" ]; then
-		printf '%s\n' "$out" | tail -25 >&2
-		fail "$name matched ${n:-0} line(s), expected >= $min"
-	fi
-	ok "$name matched $n line(s)"
+	[[ "$n" =~ ^[0-9]+$ ]] || return 1
+	printf '%s' "$n"
 }
-check_filter caddy-abuseguard-any.conf 3
-check_filter caddy-abuseguard-probe-h1.conf 3
-check_filter caddy-abuseguard-probe-h2.conf 1
+
+run_filter_count() {
+	local filter_path="$1" label="$2" out n
+	out="$(fail2ban-regex --datepattern '"ts":{EPOCH}' "$LOG" "$filter_path" 2>&1)" \
+		|| fail "fail2ban-regex failed for $label"
+	if ! n="$(extract_match_count "$out")"; then
+		printf '%s\n' "$out" | tail -25 >&2
+		fail "could not parse match count for $label"
+	fi
+	printf '%s' "$n"
+}
+
+check_filter_exact() {
+	local name="$1" expected="$2" n
+	n="$(run_filter_count "$FILTER_DIR/$name" "$name")"
+	if [ "$n" -ne "$expected" ]; then
+		fail "$name matched $n line(s), expected exactly $expected"
+	fi
+	ok "$name matched exactly $n line(s)"
+}
+
+check_filter_exact caddy-abuseguard-any.conf 0
+cat > "$TMP/legacy-any.conf" <<'FILTER'
+[Definition]
+failregex = ^(?=.*"caddy_abuseguard_site":"protected")(?=.*"client_ip":"<ADDR>").*$
+ignoreregex =
+FILTER
+legacy_n="$(run_filter_count "$TMP/legacy-any.conf" "legacy caddy-abuseguard-any")"
+if [ "$legacy_n" -lt 15 ]; then
+	fail "legacy broad filter matched only $legacy_n line(s) (expected >= 15), so exact-0 check is not discriminating"
+fi
+ok "legacy broad filter would have matched $legacy_n line(s) (correctly rejected by exact-0 contract)"
+check_filter_exact caddy-abuseguard-probe-h1.conf 3
+check_filter_exact caddy-abuseguard-probe-h2.conf 1
 
 # --- real logrotate entry + reopen -----------------------------------------
 before_lines="$(wc -l < "$LOG")"

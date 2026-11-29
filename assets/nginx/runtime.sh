@@ -640,9 +640,10 @@ map $http_upgrade $abuseguard_connection_upgrade {
 
 # Only these request paths are tagged as probes. Caddy matches its probe
 # matcher case-insensitively, so this map must be case-insensitive too.
+# /phpmyadmin is intentionally excluded: legitimate deployments serve 200s under it.
 map $uri $abuseguard_probe {
-    ~*^/(?:\.env|\.git|phpmyadmin|vendor/phpunit|cgi-bin)(?:/|$)  web-probe;
-    default                                                     "";
+    ~*^/(?:\.env|\.git|vendor/phpunit|cgi-bin)(?:/|$)  web-probe;
+    default                                            "";
 }
 
 # Privacy-trimmed JSON access log consumed by the unchanged fail2ban filters.
