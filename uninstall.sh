@@ -444,7 +444,8 @@ remove_file /etc/systemd/system/caddy-abuseguard-policy.service
 remove_file /etc/systemd/system/caddy-abuseguard-firewall.service
 for u in caddy-abuseguard-report.timer caddy-abuseguard-report.service \
          caddy-abuseguard-sync.timer caddy-abuseguard-sync.service \
-         caddy-abuseguard-analyze.service; do
+         caddy-abuseguard-analyze.service \
+         caddy-abuseguard-cloudflare.timer caddy-abuseguard-cloudflare.service; do
 	run "systemctl disable --now $u >/dev/null 2>&1 || true"
 done
 remove_file /etc/systemd/system/caddy-abuseguard-report.service
@@ -452,6 +453,8 @@ remove_file /etc/systemd/system/caddy-abuseguard-report.timer
 remove_file /etc/systemd/system/caddy-abuseguard-sync.service
 remove_file /etc/systemd/system/caddy-abuseguard-sync.timer
 remove_file /etc/systemd/system/caddy-abuseguard-analyze.service
+remove_file /etc/systemd/system/caddy-abuseguard-cloudflare.service
+remove_file /etc/systemd/system/caddy-abuseguard-cloudflare.timer
 remove_file /etc/fail2ban/jail.d/caddy-abuseguard.local
 remove_file /etc/fail2ban/jail.d/zz-caddy-abuseguard-report.local
 remove_file "$POLICY_F2B"

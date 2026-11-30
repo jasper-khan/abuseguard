@@ -1,0 +1,10 @@
+[Unit]
+Description=AbuseGuard: periodic Cloudflare IP List reconcile (expiry & allowlist cleanup)
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=1min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

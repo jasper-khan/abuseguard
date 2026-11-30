@@ -1,0 +1,31 @@
+[Unit]
+Description=AbuseGuard: reconcile Cloudflare IP Lists (expiry & allowlist cleanup)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=abuseguard
+Group=abuseguard
+ExecStart=/usr/local/libexec/caddy-abuseguard cloudflare reconcile
+
+# --- sandboxing (unprivileged; read-only config/token, writes only its state dir) ---
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/caddy-abuseguard
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

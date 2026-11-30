@@ -2174,11 +2174,14 @@ fi
 
 
 # --- systemd timers + panel --------------------------------------------------
-install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-report.service" /etc/systemd/system/
-install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-report.timer"   /etc/systemd/system/
-install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-sync.timer"     /etc/systemd/system/
-install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-firewall.service" /etc/systemd/system/
-install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-analyze.service" /etc/systemd/system/
+install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-report.service"     /etc/systemd/system/
+install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-report.timer"       /etc/systemd/system/
+install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-sync.timer"         /etc/systemd/system/
+install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-firewall.service"   /etc/systemd/system/
+install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-analyze.service"    /etc/systemd/system/
+# Installed disabled by default (opt-in once cloudflare.enabled=true is configured).
+install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-cloudflare.service" /etc/systemd/system/
+install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-cloudflare.timer"   /etc/systemd/system/
 stage_panel
 
 # --- optional interactive setup ----------------------------------------------
@@ -2337,6 +2340,9 @@ cleanup_fail2ban_rs_stage
 cleanup_fail2ban_rs_rollback
 systemctl enable caddy-abuseguard-report.timer caddy-abuseguard-sync.timer >/dev/null 2>&1 || true
 systemctl restart caddy-abuseguard-report.timer caddy-abuseguard-sync.timer >/dev/null 2>&1 || true
+if systemctl is-active --quiet caddy-abuseguard-cloudflare.timer 2>/dev/null; then
+	systemctl restart caddy-abuseguard-cloudflare.timer >/dev/null 2>&1 || true
+fi
 if ! systemctl enable --now caddy-abuseguard-analyze.service >/dev/null 2>&1 \
 	|| ! systemctl restart caddy-abuseguard-analyze.service >/dev/null 2>&1; then
 	warn "警告：caddy-abuseguard-analyze.service（Shadow 行为分析器）未能正常启动（查看：journalctl -u caddy-abuseguard-analyze）。"
