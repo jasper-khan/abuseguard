@@ -3,6 +3,7 @@
 mod allow;
 mod analyze;
 mod caddy_render;
+mod cloudflare;
 mod config;
 mod config_render;
 mod config_txn;
@@ -50,6 +51,7 @@ fn main() {
             let c = must_config();
             std::process::exit(intel::cmd_sync_intel(&c, &now_utc));
         }
+        "cloudflare" => std::process::exit(cloudflare::run(&rest)),
         "allowlist-validate" => run_allowlist_validate(&rest),
         "allowlist-check" => run_allowlist_check(&rest),
         "policy-apply" => policy::run_policy_apply(&rest),
@@ -71,7 +73,7 @@ fn main() {
 }
 
 fn usage() {
-    logf("subcommands: enqueue | analyze [--once|--watch|--summary|replay|explain] | report send-auto | sync-intel | allowlist-validate (--entry <IP/CIDR> | --file <path>) | allowlist-check --ip <IP> | policy-apply (root, Linux) | status --json | tui [--panel <path>] | firewall-render | nginx-render | caddy-render | migrate-caddy-sites | config-transaction | install-inventory | ssh-admin | version");
+    logf("subcommands: enqueue | analyze [--once|--watch|--summary|replay|explain] | cloudflare <ban|unban|reconcile|status> | report send-auto | sync-intel | allowlist-validate (--entry <IP/CIDR> | --file <path>) | allowlist-check --ip <IP> | policy-apply (root, Linux) | status --json | tui [--panel <path>] | firewall-render | nginx-render | caddy-render | migrate-caddy-sites | config-transaction | install-inventory | ssh-admin | version");
 }
 
 fn must_config() -> config::Config {

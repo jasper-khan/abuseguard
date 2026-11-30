@@ -134,6 +134,88 @@ impl Default for AnalyzerCfg {
     }
 }
 
+#[derive(serde::Deserialize, Debug, Clone)]
+pub struct CloudflareSiteCfg {
+    #[serde(default)]
+    pub list_id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for CloudflareSiteCfg {
+    fn default() -> Self {
+        Self {
+            list_id: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+fn default_cloudflare_api_base() -> String {
+    "https://api.cloudflare.com/client/v4".to_string()
+}
+
+fn default_cloudflare_owner_tag() -> String {
+    "abuseguard:v1".to_string()
+}
+
+fn default_cloudflare_poll_interval_ms() -> u64 {
+    1_000
+}
+
+fn default_cloudflare_poll_timeout_secs() -> u64 {
+    60
+}
+
+fn default_cloudflare_request_timeout_secs() -> u64 {
+    30
+}
+
+fn default_cloudflare_max_429_retries() -> u32 {
+    5
+}
+
+#[derive(serde::Deserialize, Debug, Clone)]
+pub struct CloudflareCfg {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_cloudflare_api_base")]
+    pub api_base_url: String,
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default)]
+    pub token_file: String,
+    #[serde(default = "default_cloudflare_owner_tag")]
+    pub owner_tag: String,
+    #[serde(default = "default_cloudflare_poll_interval_ms")]
+    pub poll_interval_ms: u64,
+    #[serde(default = "default_cloudflare_poll_timeout_secs")]
+    pub poll_timeout_secs: u64,
+    #[serde(default = "default_cloudflare_request_timeout_secs")]
+    pub request_timeout_secs: u64,
+    #[serde(default = "default_cloudflare_max_429_retries")]
+    pub max_429_retries: u32,
+    #[serde(default)]
+    pub sites: BTreeMap<String, CloudflareSiteCfg>,
+}
+
+impl Default for CloudflareCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_base_url: default_cloudflare_api_base(),
+            account_id: String::new(),
+            token_file: String::new(),
+            owner_tag: default_cloudflare_owner_tag(),
+            poll_interval_ms: default_cloudflare_poll_interval_ms(),
+            poll_timeout_secs: default_cloudflare_poll_timeout_secs(),
+            request_timeout_secs: default_cloudflare_request_timeout_secs(),
+            max_429_retries: default_cloudflare_max_429_retries(),
+            sites: BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(serde::Deserialize, Default, Debug, Clone)]
 pub struct Config {
     #[serde(default)]
@@ -146,6 +228,8 @@ pub struct Config {
     pub abuseipdb: AbuseCfg,
     #[serde(default)]
     pub analyzer: AnalyzerCfg,
+    #[serde(default)]
+    pub cloudflare: CloudflareCfg,
 }
 
 pub fn config_path() -> String {

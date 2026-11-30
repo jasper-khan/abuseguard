@@ -66,6 +66,7 @@ pub fn fixed_time(unix: i64) -> OffsetDateTime {
 #[derive(Debug, Clone)]
 pub struct HttpReq {
     pub n: u64,
+    pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: String,
@@ -98,6 +99,7 @@ impl HttpReq {
 pub struct HttpResp {
     pub status: u16,
     pub location: Option<String>,
+    pub headers: Vec<(String, String)>,
     pub body: String,
     /// drop the connection without responding (Go's http.ErrAbortHandler).
     pub abort: bool,
@@ -110,6 +112,7 @@ impl HttpResp {
         HttpResp {
             status: 200,
             location: None,
+            headers: Vec::new(),
             body: String::new(),
             abort: false,
             wait: None,
@@ -119,6 +122,7 @@ impl HttpResp {
         HttpResp {
             status: s,
             location: None,
+            headers: Vec::new(),
             body: String::new(),
             abort: false,
             wait: None,
@@ -128,6 +132,7 @@ impl HttpResp {
         HttpResp {
             status: 302,
             location: Some(loc.to_string()),
+            headers: Vec::new(),
             body: String::new(),
             abort: false,
             wait: None,
@@ -137,6 +142,7 @@ impl HttpResp {
         HttpResp {
             status: 200,
             location: None,
+            headers: Vec::new(),
             body: b.to_string(),
             abort: false,
             wait: None,
@@ -198,6 +204,7 @@ where
             let _ = req.as_reader().read_to_string(&mut body);
             let creq = HttpReq {
                 n,
+                method: req.method().as_str().to_string(),
                 url: req.url().to_string(),
                 headers: req
                     .headers()
@@ -231,6 +238,11 @@ where
                     r = r.with_header(
                         tiny_http::Header::from_bytes(&b"Location"[..], loc.as_bytes()).unwrap(),
                     );
+                }
+                for (k, v) in resp.headers {
+                    if let Ok(hdr) = tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()) {
+                        r = r.with_header(hdr);
+                    }
                 }
                 let _ = req.respond(r);
             });
