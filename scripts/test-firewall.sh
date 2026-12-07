@@ -143,6 +143,8 @@ if firewall_apply </dev/null >/dev/null 2>&1; then fail 'ignored existing defaul
 [ ! -e "$FIREWALL_FILE" ] && [ ! -e "$TMP/live.nft" ] || fail 'conflict changed firewall'
 RULESET_JSON='{"nftables":[{"chain":{"family":"ip","table":"filter","name":"INPUT","hook":"input","policy":"accept"}},{"rule":{"family":"ip","table":"filter","chain":"INPUT","expr":[{"jump":{"target":"ufw-before-input"}}]}}]}'
 if firewall_apply </dev/null >/dev/null 2>&1; then fail 'ignored existing input rules'; fi
+RULESET_JSON='{"nftables":[{"chain":{"family":"inet","table":"f2b-table","name":"f2b-chain","hook":"input","policy":"drop"}}]}'
+if firewall_apply </dev/null >/dev/null 2>&1; then fail 'ignored default-drop f2b-table'; fi
 RULESET_JSON='invalid-json'
 if firewall_apply </dev/null >/dev/null 2>&1; then fail 'ignored unreadable nft state'; fi
 # A failed nft listing must stop takeover instead of looking like an empty ruleset.
@@ -150,9 +152,10 @@ RULESET_JSON='{"nftables":[]}'
 NFT_LIST_FAIL=1
 if firewall_apply </dev/null >/dev/null 2>&1; then fail 'ignored nft listing failure'; fi
 NFT_LIST_FAIL=0
-# Empty accepting chains and forwarded/container traffic do not compete with
-# the input policy; RustSentinel and our own table are managed by AbuseGuard.
-RULESET_JSON='{"nftables":[{"chain":{"family":"inet","table":"filter","name":"input","hook":"input","policy":"accept"}},{"chain":{"family":"ip","table":"docker","name":"forward","hook":"forward","policy":"drop"}},{"chain":{"family":"inet","table":"rustsentinel","name":"input","hook":"input","policy":"accept"}},{"rule":{"family":"inet","table":"rustsentinel","chain":"input"}},{"chain":{"family":"inet","table":"caddy_abuseguard_intel","name":"input","hook":"input","policy":"accept"}},{"rule":{"family":"inet","table":"caddy_abuseguard_intel","chain":"input"}},{"chain":{"family":"inet","table":"caddy_abuseguard","name":"input","hook":"input","policy":"drop"}}]}'
+# Empty accepting chains, forwarded/container traffic, and accept-policy
+# legacy/distro f2b-table do not compete with the input policy; RustSentinel
+# and our own tables are managed by AbuseGuard.
+RULESET_JSON='{"nftables":[{"chain":{"family":"inet","table":"filter","name":"input","hook":"input","policy":"accept"}},{"chain":{"family":"ip","table":"docker","name":"forward","hook":"forward","policy":"drop"}},{"chain":{"family":"inet","table":"f2b-table","name":"f2b-chain","hook":"input","policy":"accept"}},{"rule":{"family":"inet","table":"f2b-table","chain":"f2b-chain"}},{"chain":{"family":"inet","table":"rustsentinel","name":"input","hook":"input","policy":"accept"}},{"rule":{"family":"inet","table":"rustsentinel","chain":"input"}},{"chain":{"family":"inet","table":"caddy_abuseguard_intel","name":"input","hook":"input","policy":"accept"}},{"rule":{"family":"inet","table":"caddy_abuseguard_intel","chain":"input"}},{"chain":{"family":"inet","table":"caddy_abuseguard","name":"input","hook":"input","policy":"drop"}}]}'
 firewall_apply </dev/null >/dev/null
 for rule in 'tcp 22 any' 'tcp 2200 any' 'tcp 2222 any' 'tcp 443 any' 'udp 443 any'; do
 	firewall_ports | grep -qxF "$rule" || fail "missing initial rule: $rule"

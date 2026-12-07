@@ -578,12 +578,13 @@ firewall_running() { nft list table inet caddy_abuseguard >/dev/null 2>&1; }
 firewall_check_conflicts() {
 	local conflicts
 	# An accept here cannot override another base chain's drop. Ignore empty
-	# accept chains and our managed tables (port, intel, rustsentinel);
-	# reject competing input rules.
+	# accept chains, our managed tables (port, intel, rustsentinel), and
+	# accept-policy f2b-table (active during 1.x upgrades before legacy
+	# cleanup, or distro fail2ban); reject competing input rules.
 	conflicts="$(nft -t -j list ruleset | jq -r '
 		.nftables as $objects | $objects[] | .chain // empty |
 		select(.hook == "input" and (.family == "inet" or .family == "ip" or .family == "ip6")) |
-		select(.table != "caddy_abuseguard" and .table != "caddy_abuseguard_intel" and .table != "rustsentinel") |
+		select(.table != "caddy_abuseguard" and .table != "caddy_abuseguard_intel" and .table != "rustsentinel" and (.table != "f2b-table" or .policy != "accept")) |
 		. as $chain |
 		select(.policy == "drop" or any($objects[];
 			.rule.family == $chain.family and .rule.table == $chain.table and .rule.chain == $chain.name)) |
