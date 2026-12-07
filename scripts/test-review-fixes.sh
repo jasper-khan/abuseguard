@@ -202,7 +202,7 @@ probe_binary "$GOOD_BIN" "engine" 0.3.33 || fail "matching legacy engine probe w
 [ "$PROBED_BINARY_VERSION_OUTPUT" = 'abuseguard-engine 0.3.33' ] || fail "version output was lost"
 
 # The Caddy release download must not reuse the engine's staging slot: the
-# engine is staged first, committed only after fail2ban is paused.
+# engine is staged first and committed separately.
 STAGED_BIN="$TMP/engine.staged"
 printf 'staged engine\n' > "$STAGED_BIN"
 write_sum "$GOOD_BIN"
@@ -224,11 +224,6 @@ STAGED_BIN=""
 	else \
 		cp target/release/caddy-abuseguard.exe "$ENGINE_BUILD"; \
 	fi)
-
-# The engine removed the enqueue --mode flag; fail2ban must not keep sending it.
-if grep -q -- '--mode' "$ROOT/assets/fail2ban/action.d/caddy-abuseguard-queue.conf"; then
-	fail "stale enqueue --mode flag remains in fail2ban action"
-fi
 
 for name in validate_caddyfile wl_valid wl_candidate wl_commit; do
 	extract_function "$name" "$ROOT/abuseguard.sh" >> "$FUNCTIONS"
@@ -563,12 +558,12 @@ if proxy_mode >/dev/null 2>&1; then fail "missing backend record was accepted"; 
 # Default intel.max_entries (120000 on default feed) migrates to template value; custom bounds/feeds stay intact.
 if command -v jq >/dev/null 2>&1; then
 	mkdir -p "$CONF_TEST"
-	jq '.intel.max_entries = 120000 | .abuseipdb.report_key_file = "/etc/caddy-abuseguard/custom.key"' \
+	jq '.intel.max_entries = 120000 | .custom_marker = "keep"' \
 		"$ROOT/assets/config/config.json.template" > "$CONF_TEST/config.json"
 	migrate_default_intel_max_entries "$CONF_TEST/config.json" "$ROOT/assets/config/config.json.template"
 	[ "$(jq -r '.intel.max_entries' "$CONF_TEST/config.json")" = "250000" ] \
 		|| fail "default intel.max_entries=120000 was not migrated to 250000"
-	[ "$(jq -r '.abuseipdb.report_key_file' "$CONF_TEST/config.json")" = "/etc/caddy-abuseguard/custom.key" ] \
+	[ "$(jq -r '.custom_marker' "$CONF_TEST/config.json")" = "keep" ] \
 		|| fail "intel.max_entries migration altered unrelated config fields"
 
 	jq '.intel.max_entries = 180000' "$ROOT/assets/config/config.json.template" > "$CONF_TEST/config.json"

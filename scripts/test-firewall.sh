@@ -40,9 +40,9 @@ rules="$2"
 ENGINE="$3"
 # Drain nft's listing: grep -q + SIGPIPE + pipefail would abort with rc 141.
 table_has() { nft list table "$1" "$2" | grep -F "$3" >/dev/null; }
-# Stand in for Fail2Ban's independent table, including an IPv4 ban set.
+# Stand in for RustSentinel's independent table, including an IPv4 ban set.
 nft -f - <<'NFT'
-table inet f2b-table {
+table inet rustsentinel {
 	set banned { type ipv4_addr; elements = { 198.51.100.10 }; }
 	chain input {
 		type filter hook input priority -1; policy accept;
@@ -50,7 +50,7 @@ table inet f2b-table {
 	}
 }
 NFT
-before="$(nft list table inet f2b-table)"
+before="$(nft list table inet rustsentinel)"
 firewall_check_conflicts
 # The installer's noninteractive entry initializes the same persistent rules
 # and boot service as the panel. Use real nft, with only systemd/SSH doubled.
@@ -82,9 +82,9 @@ nft -f "$rules"
 nft -f "$rules" # repeat application must not duplicate rules
 [ "$(nft list table inet caddy_abuseguard | grep -c 'tcp dport 22 accept')" = 1 ]
 if table_has inet caddy_abuseguard 'dport 8080'; then exit 1; fi
-[ "$(nft list table inet f2b-table)" = "$before" ]
+[ "$(nft list table inet rustsentinel)" = "$before" ]
 nft delete table inet caddy_abuseguard
-[ "$(nft list table inet f2b-table)" = "$before" ]
+[ "$(nft list table inet rustsentinel)" = "$before" ]
 systemctl start "$FIREWALL_SERVICE" # boot restores the saved policy
 table_has inet caddy_abuseguard 'tcp dport 22 accept'
 nft 'add table inet foreign_filter; add chain inet foreign_filter input { type filter hook input priority 0; policy drop; }'
@@ -135,7 +135,7 @@ systemctl() {
 		*) fail "unexpected systemctl command: $*" ;;
 	esac
 }
-fail2ban-client() { fail 'port management must not modify Fail2Ban'; }
+rustsentinel() { fail 'port management must not modify RustSentinel'; }
 
 # An existing filtering policy must not be silently layered with ours.
 RULESET_JSON='{"nftables":[{"chain":{"family":"inet","table":"filter","name":"input","hook":"input","policy":"drop"}}]}'
@@ -151,8 +151,8 @@ NFT_LIST_FAIL=1
 if firewall_apply </dev/null >/dev/null 2>&1; then fail 'ignored nft listing failure'; fi
 NFT_LIST_FAIL=0
 # Empty accepting chains and forwarded/container traffic do not compete with
-# the input policy; Fail2Ban and our own table are managed by AbuseGuard.
-RULESET_JSON='{"nftables":[{"chain":{"family":"inet","table":"filter","name":"input","hook":"input","policy":"accept"}},{"chain":{"family":"ip","table":"docker","name":"forward","hook":"forward","policy":"drop"}},{"chain":{"family":"inet","table":"f2b-table","name":"input","hook":"input","policy":"accept"}},{"rule":{"family":"inet","table":"f2b-table","chain":"input"}},{"chain":{"family":"inet","table":"caddy_abuseguard_intel","name":"input","hook":"input","policy":"accept"}},{"rule":{"family":"inet","table":"caddy_abuseguard_intel","chain":"input"}},{"chain":{"family":"inet","table":"caddy_abuseguard","name":"input","hook":"input","policy":"drop"}}]}'
+# the input policy; RustSentinel and our own table are managed by AbuseGuard.
+RULESET_JSON='{"nftables":[{"chain":{"family":"inet","table":"filter","name":"input","hook":"input","policy":"accept"}},{"chain":{"family":"ip","table":"docker","name":"forward","hook":"forward","policy":"drop"}},{"chain":{"family":"inet","table":"rustsentinel","name":"input","hook":"input","policy":"accept"}},{"rule":{"family":"inet","table":"rustsentinel","chain":"input"}},{"chain":{"family":"inet","table":"caddy_abuseguard_intel","name":"input","hook":"input","policy":"accept"}},{"rule":{"family":"inet","table":"caddy_abuseguard_intel","chain":"input"}},{"chain":{"family":"inet","table":"caddy_abuseguard","name":"input","hook":"input","policy":"drop"}}]}'
 firewall_apply </dev/null >/dev/null
 for rule in 'tcp 22 any' 'tcp 2200 any' 'tcp 2222 any' 'tcp 443 any' 'udp 443 any'; do
 	firewall_ports | grep -qxF "$rule" || fail "missing initial rule: $rule"
@@ -286,7 +286,7 @@ CHECK_FAIL=0
 grep -q '^# policy ipv4-in=1' "$FIREWALL_FILE" || fail 'a failed policy change altered the saved policy'
 RULESET_JSON='{"nftables":[{"chain":{"family":"inet","table":"filter","name":"input","hook":"input","policy":"drop"}}]}'
 if firewall_set_policy ipv4 0 >/dev/null 2>&1; then fail 'policy change ignored a conflicting input policy'; fi
-RULESET_JSON='{"nftables":[{"chain":{"family":"inet","table":"filter","name":"input","hook":"input","policy":"accept"}},{"chain":{"family":"ip","table":"docker","name":"forward","hook":"forward","policy":"drop"}},{"chain":{"family":"inet","table":"f2b-table","name":"input","hook":"input","policy":"accept"}},{"rule":{"family":"inet","table":"f2b-table","chain":"input"}},{"chain":{"family":"inet","table":"caddy_abuseguard_intel","name":"input","hook":"input","policy":"accept"}},{"rule":{"family":"inet","table":"caddy_abuseguard_intel","chain":"input"}},{"chain":{"family":"inet","table":"caddy_abuseguard","name":"input","hook":"input","policy":"drop"}}]}'
+RULESET_JSON='{"nftables":[{"chain":{"family":"inet","table":"filter","name":"input","hook":"input","policy":"accept"}},{"chain":{"family":"ip","table":"docker","name":"forward","hook":"forward","policy":"drop"}},{"chain":{"family":"inet","table":"rustsentinel","name":"input","hook":"input","policy":"accept"}},{"rule":{"family":"inet","table":"rustsentinel","chain":"input"}},{"chain":{"family":"inet","table":"caddy_abuseguard_intel","name":"input","hook":"input","policy":"accept"}},{"rule":{"family":"inet","table":"caddy_abuseguard_intel","chain":"input"}},{"chain":{"family":"inet","table":"caddy_abuseguard","name":"input","hook":"input","policy":"drop"}}]}'
 grep -q '^# policy ipv4-in=1' "$FIREWALL_FILE" || fail 'a conflicting policy change altered the saved policy'
 
 # IPv6 source rules render and round-trip.

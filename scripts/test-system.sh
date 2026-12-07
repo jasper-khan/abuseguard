@@ -2,6 +2,7 @@
 # Integration checks for a disposable, privileged Debian/systemd container or
 # VM AFTER install.sh has run. Never run this against a real server installation.
 set -euo pipefail
+PATH="$PATH:/usr/local/sbin"
 if [ "${ABUSEGUARD_TEST_SYSTEM:-}" != 1 ] || [ "$(id -u)" != 0 ] \
 	|| { [ ! -f /.dockerenv ] && [ "${ABUSEGUARD_TEST_SYSTEM_VM:-}" != 1 ]; }; then
 	echo 'requires ABUSEGUARD_TEST_SYSTEM=1 as root in a disposable Docker container, or with ABUSEGUARD_TEST_SYSTEM_VM=1 in a disposable VM' >&2
@@ -45,33 +46,25 @@ cleanup() {
 	[ -z "$SITE_LINK" ] || rm -f -- "$SITE_LINK"
 }
 trap cleanup EXIT
-systemctl stop caddy-abuseguard-sync.timer caddy-abuseguard-report.timer
-fail2ban-client -t
+systemctl stop caddy-abuseguard-sync.timer
+rustsentinel check -c /etc/rustsentinel/config.toml
 [ -x /usr/local/libexec/caddy-abuseguard ] || fail 'engine missing'
 systemctl is-enabled --quiet caddy-abuseguard-policy.service || fail 'policy boot restore not enabled'
 policy_exec="$(systemctl show -p ExecStart caddy-abuseguard-policy.service)"
 grep -q 'policy-apply' <<<"$policy_exec" \
 	|| fail 'policy boot restore does not call the engine policy-apply subcommand'
-for jail in caddy-rate-local caddy-probe-h1 caddy-probe-h2 sshd; do
-	fail2ban-client status "$jail" >/dev/null || fail "jail not enabled: $jail"
-done
-# The same jail IDs must watch the chosen backend's log; a missing rewrite would
-# silently leave nginx mode reading a nonexistent Caddy log.
-for jail in caddy-rate-local caddy-probe-h1 caddy-probe-h2; do
-	logpath="$(fail2ban-client get "$jail" logpath 2>/dev/null)" \
-		|| fail "cannot read logpath for $jail"
-	case "$logpath" in
-		*"$WEB_LOG"*) ;;
-		*) fail "jail $jail does not watch $WEB_LOG (got: $logpath)" ;;
-	esac
-done
+rs_status="$(rustsentinel status --json)" || fail 'rustsentinel status --json failed'
+jq -e '.daemon == "running" and .state == "ok" and (.jails | has("web") and has("sshd"))' <<<"$rs_status" >/dev/null \
+	|| fail "rustsentinel missing required jails (web/sshd): $rs_status"
+grep -qF "log = \"$WEB_LOG\"" /etc/rustsentinel/config.toml \
+	|| fail "rustsentinel web jail does not watch $WEB_LOG"
 if [ "$MODE" = nginx ]; then
 	[ ! -d /var/log/caddy ] || fail 'nginx mode created /var/log/caddy'
 fi
 nft list table inet caddy_abuseguard_intel >/dev/null || fail 'native intel table missing'
 # Disposable fixture ports. The product opens only SSH/443 by default; the
 # smoke needs its own HTTP fixture (80) and echo listener (8443) reachable
-# before bans exist. This still exercises real nft behaviour: a fail2ban drop
+# before bans exist. This still exercises real nft behaviour: a RustSentinel drop
 # must override these accepts, and the intel table must drop independently.
 /usr/local/bin/ag --firewall-open tcp 80 >/dev/null || fail 'could not open fixture port 80'
 /usr/local/bin/ag --firewall-open tcp 8443 >/dev/null || fail 'could not open fixture port 8443'
@@ -153,19 +146,15 @@ for kind, port in [(socket.SOCK_STREAM, 22), (socket.SOCK_STREAM, 8443), (socket
 PY
 probe() { ip netns exec "$NS" python3 "$WORK/probe.py" "$1" "${3:-198.18.0.1}" "$2"; }
 has_ban() {
-	local out
-	out="$(fail2ban-client get "$1" banip 2>/dev/null)" || return 1
-	case " $out " in *" $2 "*) return 0 ;; esac
-	return 1
+	rustsentinel status --json 2>/dev/null \
+		| jq -e --arg j "$1" --arg ip "$2" '.bans[]? | select(.jail == $j and .ip == $ip)' >/dev/null 2>&1
 }
 wait_ban() {
 	for _ in {1..50}; do has_ban "$1" "$2" && return 0; sleep 0.2; done
 	fail "no ban in $1 for $2"
 }
 ssh_failure() {
-	# Generate a real sshd auth failure from the netns source. The distro
-	# fail2ban defaults use the systemd backend, so synthetic /var/log/auth.log
-	# lines are never read there; real failures exercise the installed jail.
+	# Generate a real sshd auth failure from the netns source.
 	ip netns exec "$NS" ssh -b "$1" -F /dev/null \
 		-o BatchMode=yes -o PreferredAuthentications=publickey -o PubkeyAuthentication=yes \
 		-o IdentityFile=/nonexistent -o StrictHostKeyChecking=no \
@@ -174,25 +163,23 @@ ssh_failure() {
 }
 probe "$BAD" allow
 probe "$BAD6" allow 2001:db8:123::1
-for _ in {1..5}; do
-	ip netns exec "$NS" curl -fsS --interface "$BAD" --max-time 2 "$WEB_URL/.env" >/dev/null || true
-done
-wait_ban caddy-probe-h1 "$BAD"
+ip netns exec "$NS" curl -fsS --interface "$BAD" --max-time 2 "$WEB_URL/.env" >/dev/null || true
+wait_ban web "$BAD"
 [ -s "$WEB_LOG" ] || fail "no access-log entries in $WEB_LOG"
 probe "$BAD" drop
-fail2ban-client set sshd banip "$BAD" >/dev/null
-fail2ban-client set caddy-probe-h1 unbanip "$BAD" >/dev/null
+rustsentinel ban "$BAD" 10m >/dev/null
+rustsentinel unban "$BAD" --jail web >/dev/null
 probe "$BAD" drop
-fail2ban-client unban "$BAD" >/dev/null
+rustsentinel unban "$BAD" >/dev/null
 probe "$BAD" allow
 echo 'PASS: Web detection blocks SSH, other TCP ports and UDP; independent bans survive partial unban'
 
-retries="$(fail2ban-client get sshd maxretry)"
+retries=5
 for ((i=0; i<retries; i++)); do ssh_failure "$BAD"; done
 wait_ban sshd "$BAD"
 probe "$BAD" drop
 if ip netns exec "$NS" curl -fsS --interface "$BAD" --max-time 2 "$WEB_URL/" >/dev/null 2>&1; then fail 'SSH-banned IP still reaches Web'; fi
-fail2ban-client unban "$BAD" >/dev/null
+rustsentinel unban "$BAD" >/dev/null
 echo 'PASS: SSH authentication failures trigger the global ban'
 
 # The disposable test feed is tiny; lower the configured bounds so the intel
@@ -208,27 +195,25 @@ chmod 0640 /etc/caddy-abuseguard/whitelist
 /usr/local/bin/ag --policy-apply >/dev/null || fail 'policy apply failed'
 probe "$INTEL" drop
 probe "$TRUSTED" allow
-sshd_ips="$(fail2ban-client status sshd 2>/dev/null | sed -n 's/.*Banned IP list:[[:space:]]*//p')"
-case " $sshd_ips " in
-	*" $INTEL "*)
-		fail 'intel enforcement still used fail2ban' ;;
-esac
-echo 'PASS: native intel table drops feed sources; the allowlist exception lets a listed source through without fail2ban'
+if rustsentinel status --json 2>/dev/null | jq -e --arg ip "$INTEL" '.bans[]? | select(.ip == $ip)' >/dev/null 2>&1; then
+	fail 'intel enforcement unexpectedly used rustsentinel'
+fi
+echo 'PASS: native intel table drops feed sources; the allowlist exception lets a listed source through'
 
 for ((i=0; i<retries+1; i++)); do ssh_failure "$TRUSTED"; done
 for _ in {1..6}; do
 	ip netns exec "$NS" curl -fsS --interface "$TRUSTED" --max-time 2 "$WEB_URL/.env" >/dev/null
 done
 sleep 2
-for jail in caddy-rate-local caddy-probe-h1 sshd; do
+for jail in web sshd manual; do
 	if has_ban "$jail" "$TRUSTED"; then fail "allowlisted IP banned by $jail"; fi
 done
 probe "$TRUSTED" allow
 echo 'PASS: the same allowlist overrides Web/SSH behavior and intel hits'
 
-fail2ban-client set caddy-rate-local banip "$BAD6" >/dev/null
+rustsentinel ban "$BAD6" 10m >/dev/null
 probe "$BAD6" drop 2001:db8:123::1
-fail2ban-client unban "$BAD6" >/dev/null
+rustsentinel unban "$BAD6" >/dev/null
 probe "$BAD6" allow 2001:db8:123::1
 echo 'PASS: global source-IP blocking and unban also work for IPv6'
 nft list ruleset > "$WORK/nft-ruleset.txt"

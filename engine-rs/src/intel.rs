@@ -702,7 +702,7 @@ fn cmd_sync_intel_multi(c: &Config, get_now: &dyn Fn() -> OffsetDateTime) -> i32
         return 1;
     }
     let meta = IntelMeta {
-        generated_at: crate::report::format_utc_rfc3339(get_now()),
+        generated_at: crate::util::format_utc_rfc3339(get_now()),
         source_commit: first_commit,
         ipv4: total,
         ipv6: 0,
@@ -802,7 +802,7 @@ pub fn cmd_sync_intel(c: &Config, get_now: &dyn Fn() -> OffsetDateTime) -> i32 {
         return 1;
     }
     let meta = IntelMeta {
-        generated_at: crate::report::format_utc_rfc3339(get_now()),
+        generated_at: crate::util::format_utc_rfc3339(get_now()),
         source_commit: commit.clone(),
         ipv4: count,
         ipv6: 0,
@@ -823,7 +823,7 @@ pub fn cmd_sync_intel(c: &Config, get_now: &dyn Fn() -> OffsetDateTime) -> i32 {
 mod tests {
     use super::*;
     use crate::config::Config;
-    use crate::report::now_utc;
+    use crate::util::now_utc;
     use crate::testutil::{start_server, HttpResp, TempDir};
 
     fn cfg_with_state(dir: &TempDir) -> Config {

@@ -1,8 +1,7 @@
 {
   "allowlist_file": "/etc/caddy-abuseguard/whitelist",
   "paths": {
-    "state_dir": "/var/lib/caddy-abuseguard",
-    "reports_dir": "/var/lib/caddy-abuseguard/reports"
+    "state_dir": "/var/lib/caddy-abuseguard"
   },
   "intel": {
     "source_url": "https://raw.githubusercontent.com/borestad/blocklist-abuseipdb/{commit}/abuseipdb-s100-14d.ipv4",
@@ -10,13 +9,6 @@
     "token_file": "",
     "min_entries": 90000,
     "max_entries": 250000
-  },
-  "abuseipdb": {
-    "enabled": true,
-    "report_url": "https://api.abuseipdb.com/api/v2/report",
-    "report_key_file": "/etc/caddy-abuseguard/abuseipdb-report.key",
-    "daily_report_cap": 1000,
-    "dedupe_window": "15m"
   },
   "analyzer": {
     "mode": "shadow",

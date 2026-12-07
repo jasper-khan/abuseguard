@@ -314,8 +314,8 @@ for phase in before-engine after-engine success no-old-panel first-install resto
 		source "$FUNCTIONS"
 		warn() { :; }
 		die() { echo "$*" >&2; exit 1; }
-		restore_f2b_assets() { :; }
-		resume_fail2ban_after_failure() { :; }
+		restore_rustsentinel_backup() { :; }
+		cleanup_rustsentinel_stage() { :; }
 		systemctl() { :; }
 
 		mkdir -p "$TMP/panel-cutover/$phase/src"
@@ -331,7 +331,8 @@ for phase in before-engine after-engine success no-old-panel first-install resto
 		ENGINE_SWAPPED=0
 		INSTALL_COMPLETE=0
 		UNIT_ROLLBACK_DIR=""
-		F2B_ROLLBACK_DIR=""
+		RS_BACKUP_BIN=""
+		RS_BACKUP_UNIT=""
 		printf '%s\n' new-engine > "$STAGED_BIN"
 		printf '%s\n' new-panel > "$SRC_DIR/abuseguard.sh"
 		if [ "$phase" != first-install ]; then

@@ -13,11 +13,11 @@ ExecStart=/usr/local/libexec/caddy-abuseguard policy-apply
 
 # --- sandboxing --------------------------------------------------------------
 # Root oneshot: nft needs CAP_NET_ADMIN; the applier writes its snapshots and
-# the generated fail2ban ignoreip file. Everything else is read-only.
+# the generated rustsentinel config. Everything else is read-only.
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/etc/caddy-abuseguard /var/lib/caddy-abuseguard /etc/fail2ban/jail.d
+ReadWritePaths=/etc/caddy-abuseguard /var/lib/caddy-abuseguard /etc/rustsentinel
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true

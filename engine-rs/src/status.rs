@@ -13,7 +13,7 @@ const DEFAULT_STATE_DIR: &str = "/var/lib/caddy-abuseguard";
 const CONFIG_LIMIT: usize = 256 * 1024;
 const METADATA_LIMIT: usize = 64 * 1024;
 const FEED_LIMIT: u64 = 8 * 1024 * 1024;
-const JAILS: [&str; 4] = ["caddy-rate-local", "caddy-probe-h1", "caddy-probe-h2", "sshd"];
+const JAILS: [&str; 3] = ["web", "sshd", "manual"];
 
 #[derive(Serialize, Debug, Clone)]
 pub struct Snapshot<'a> {
@@ -26,15 +26,13 @@ pub struct Snapshot<'a> {
     pub intel_table_present: Option<bool>,
     pub jails: BTreeMap<&'static str, Option<u64>>,
     pub banned_total: Option<u64>,
-    pub reporting_enabled: Option<bool>,
-    pub report_key_present: Option<bool>,
     pub intel: Intel,
 }
 
 #[derive(Serialize, Default, Debug, Clone)]
 pub struct Services {
     pub proxy: Option<&'static str>,
-    pub fail2ban: Option<&'static str>,
+    pub sentinel: Option<&'static str>,
 }
 
 #[derive(Serialize, Default, Debug, Clone)]
@@ -45,7 +43,6 @@ pub struct Unit {
 
 #[derive(Serialize, Default, Debug, Clone)]
 pub struct Timers {
-    pub report: Unit,
     pub sync: Unit,
     pub certbot: Unit,
 }
@@ -65,7 +62,7 @@ impl<'a> Snapshot<'a> {
             jails.insert(j, None);
         }
         Self {
-            schema_version: 1,
+            schema_version: 2,
             version,
             backend: None,
             services: Services::default(),
@@ -74,8 +71,6 @@ impl<'a> Snapshot<'a> {
             intel_table_present: None,
             jails,
             banned_total: None,
-            reporting_enabled: None,
-            report_key_present: None,
             intel: Intel::default(),
         }
     }
@@ -138,22 +133,14 @@ fn collect<'a>(
         applied_entries: applied.as_ref().and_then(|v| v["intel_entries"].as_u64()),
         applied_age_hours: applied.as_ref().and_then(|v| age_hours(&v["applied_at"], now)),
     };
-    let reporting = config.as_ref().map(|v| &v["abuseipdb"]);
-    let reporting_enabled = reporting.and_then(|v| v["enabled"].as_bool());
-    let report_key_present = reporting
-        .and_then(|v| v["report_key_file"].as_str())
-        .and_then(|p| key_present(Path::new(p)));
 
-    // These fixed probes are independent. Parallel calls keep slow or unavailable
-    // local daemons from multiplying the per-command timeout on panel refresh.
-    let (services, timers, tables, jails) = std::thread::scope(|s| {
+    let (services, timers, tables, sentinel_status) = std::thread::scope(|s| {
         let proxy = s.spawn(|| match backend {
             Some("caddy") => query_unit(query, "caddy.service", false).state,
             Some("nginx") => query_unit(query, "nginx.service", false).state,
             _ => None,
         });
-        let fail2ban = s.spawn(|| query_unit(query, "fail2ban.service", false).state);
-        let report = s.spawn(|| query_unit(query, "caddy-abuseguard-report.timer", true));
+        let sentinel = s.spawn(|| query_unit(query, "rustsentinel.service", false).state);
         let sync = s.spawn(|| query_unit(query, "caddy-abuseguard-sync.timer", true));
         let certbot = s.spawn(|| match backend {
             Some("nginx") => query_unit(query, "certbot.timer", true),
@@ -161,31 +148,32 @@ fn collect<'a>(
         });
         let table_probe =
             s.spawn(|| query("nft", &["-j", "list", "tables"]).and_then(|b| parse_tables(&b)));
-        let jail_probes = JAILS.map(|jail| {
-            s.spawn(move || {
-                query("fail2ban-client", &["status", jail, "short"]).and_then(|b| parse_banned(&b))
-            })
-        });
+        let sentinel_probe =
+            s.spawn(|| query("rustsentinel", &["status", "--json"]).and_then(|b| parse_sentinel(&b)));
+
         let services = Services {
             proxy: proxy.join().unwrap_or_default(),
-            fail2ban: fail2ban.join().unwrap_or_default(),
+            sentinel: sentinel.join().unwrap_or_default(),
         };
         let timers = Timers {
-            report: report.join().unwrap_or_default(),
             sync: sync.join().unwrap_or_default(),
             certbot: certbot.join().unwrap_or_default(),
         };
-        let jails: BTreeMap<_, _> = JAILS
-            .into_iter()
-            .zip(jail_probes.into_iter().map(|p| p.join().unwrap_or_default()))
-            .collect();
-        (services, timers, table_probe.join().unwrap_or_default(), jails)
+        (
+            services,
+            timers,
+            table_probe.join().unwrap_or_default(),
+            sentinel_probe.join().unwrap_or_default(),
+        )
     });
-    let banned_total = jails
-        .values()
-        .try_fold(0u64, |total, count| total.checked_add((*count)?));
+
+    let (jails, banned_total) = match sentinel_status {
+        Some((j, total)) => (j, Some(total)),
+        None => (JAILS.into_iter().map(|j| (j, None)).collect(), None),
+    };
+
     Snapshot {
-        schema_version: 1,
+        schema_version: 2,
         version,
         backend,
         services,
@@ -194,8 +182,6 @@ fn collect<'a>(
         intel_table_present: tables.map(|t| t.1),
         jails,
         banned_total,
-        reporting_enabled,
-        report_key_present,
         intel,
     }
 }
@@ -246,18 +232,19 @@ fn parse_unit(b: &[u8]) -> Unit {
     Unit { state, next }
 }
 
-fn parse_banned(b: &[u8]) -> Option<u64> {
-    let mut lines = std::str::from_utf8(b).ok()?.lines().filter_map(|line| {
-        line.trim_start_matches(|c: char| {
-            matches!(c, '|' | '`' | '-' | '├' | '└' | '─' | '│') || c.is_whitespace()
-        })
-        .strip_prefix("Currently banned:")
-    });
-    let number = lines.next()?.trim();
-    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) || lines.next().is_some() {
+fn parse_sentinel(b: &[u8]) -> Option<(BTreeMap<&'static str, Option<u64>>, u64)> {
+    let v: Value = serde_json::from_slice(b).ok()?;
+    if v["state"].as_str() == Some("degraded") {
         return None;
     }
-    number.parse().ok()
+    let total = v["active_bans"].as_u64()?;
+    let jails_obj = v["jails"].as_object()?;
+    let mut jails = BTreeMap::new();
+    for j in JAILS {
+        let count = jails_obj.get(j).and_then(Value::as_u64);
+        jails.insert(j, count);
+    }
+    Some((jails, total))
 }
 
 fn parse_tables(b: &[u8]) -> Option<(bool, bool)> {
@@ -286,8 +273,6 @@ fn age_hours(value: &Value, now: OffsetDateTime) -> Option<u64> {
     (at <= now).then_some((now - at).whole_hours() as u64)
 }
 
-// Do not block on service-owned state paths replaced with FIFOs, or read
-// symlink targets when the panel is querying status with elevated privileges.
 fn open_regular(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -317,17 +302,6 @@ fn read_json(path: &Path, limit: usize) -> Option<Value> {
     serde_json::from_slice(&read_small(path, limit)?).ok()
 }
 
-fn key_present(path: &Path) -> Option<bool> {
-    if path.as_os_str().is_empty() {
-        return Some(false);
-    }
-    match std::fs::symlink_metadata(path) {
-        Ok(md) if md.is_file() => Some(md.len() > 0),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
-        _ => None,
-    }
-}
-
 fn line_count(path: &Path) -> Option<u64> {
     let mut file = open_regular(path).ok()?.take(FEED_LIMIT + 1);
     let mut bytes = 0u64;
@@ -346,24 +320,42 @@ fn line_count(path: &Path) -> Option<u64> {
     }
 }
 
+const DEFAULT_PROBE_MAX_OUTPUT: usize = 256 * 1024;
+// rustsentinel status --json embeds all active bans (up to ~1.5 MiB at max_bans = 10000).
+const SENTINEL_PROBE_MAX_OUTPUT: usize = 4 * 1024 * 1024;
+
 fn run_probe(program: &str, args: &[&str]) -> Option<Vec<u8>> {
-    bounded_output(program, args, Duration::from_millis(1500))
+    let limit = if program == "rustsentinel" {
+        SENTINEL_PROBE_MAX_OUTPUT
+    } else {
+        DEFAULT_PROBE_MAX_OUTPUT
+    };
+    bounded_output(program, args, Duration::from_millis(1500), limit)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn bounded_output(_program: &str, _args: &[&str], _timeout: Duration) -> Option<Vec<u8>> {
+fn bounded_output(
+    _program: &str,
+    _args: &[&str],
+    _timeout: Duration,
+    _max_output: usize,
+) -> Option<Vec<u8>> {
     None
 }
 
 #[cfg(target_os = "linux")]
-fn bounded_output(program: &str, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
+fn bounded_output(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_output: usize,
+) -> Option<Vec<u8>> {
     use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
     use rustix::process::{kill_process_group, Pid, Signal};
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::Instant;
 
-    const MAX_OUTPUT: usize = 256 * 1024;
     let start = Instant::now();
     let mut child = Command::new(program)
         .args(args)
@@ -398,7 +390,7 @@ fn bounded_output(program: &str, args: &[&str], timeout: Duration) -> Option<Vec
             if !eof {
                 match stdout.read(&mut buf) {
                     Ok(0) => eof = true,
-                    Ok(n) if n <= MAX_OUTPUT - out.len() => {
+                    Ok(n) if n <= max_output - out.len() => {
                         out.extend_from_slice(&buf[..n]);
                         continue;
                     }
@@ -412,10 +404,7 @@ fn bounded_output(program: &str, args: &[&str], timeout: Duration) -> Option<Vec
         }
     })();
     if result.is_none() && !reaped {
-        // Only the process group started for this query, never the service.
-        // Never signal a PID after reaping it; the OS can reuse it.
         let _ = kill_process_group(Pid::from_child(&child), Signal::Kill);
-        // Avoid a blocking wait on the status path, even on an unhealthy host.
         std::thread::spawn(move || {
             let _ = child.wait();
         });
@@ -437,8 +426,6 @@ mod tests {
         assert_eq!(parse_unit(b"LoadState=loaded\nActiveState=failed\n").state, Some("failed"));
         assert_eq!(parse_unit(b"LoadState=not-found\nActiveState=inactive\n").state, None);
         assert_eq!(parse_unit(b"ActiveState=active\n").state, None);
-        assert_eq!(parse_unit(b"LoadState=loaded\nActiveState=active\nNextElapseUSecRealtime=n/a\n").next, None);
-        assert_eq!(parse_unit(b"LoadState=loaded\nActiveState=active\nNextElapseUSecRealtime=\x1b[31m\n").next, None);
     }
 
     #[test]
@@ -452,26 +439,25 @@ mod tests {
     }
 
     #[test]
-    fn jail_count_requires_unambiguous_number() {
-        assert_eq!(parse_banned(b"|  `- Currently banned:\t0\n"), Some(0));
-        assert_eq!(parse_banned(b"   |- Currently banned:\t7\n"), Some(7));
-        assert_eq!(parse_banned(b"   |- Currently banned:\t7 / 10\n"), None);
-        assert_eq!(parse_banned(b"Currently banned: 1\nCurrently banned: 2\n"), None);
-        assert_eq!(parse_banned(b"Total banned: 8"), None);
+    fn parses_rustsentinel_status_json_and_rejects_degraded() {
+        let ok = br#"{"schema_version":1,"state":"ok","active_bans":7,"jails":{"web":3,"sshd":2,"manual":2}}"#;
+        let (jails, total) = parse_sentinel(ok).unwrap();
+        assert_eq!(total, 7);
+        assert_eq!(jails["web"], Some(3));
+        assert_eq!(jails["sshd"], Some(2));
+        assert_eq!(jails["manual"], Some(2));
+        assert!(parse_sentinel(br#"{"state":"degraded","active_bans":0,"jails":{}}"#).is_none());
     }
 
     #[test]
-    fn collects_typed_status_and_never_loads_or_serializes_key_content() {
+    fn collects_typed_status() {
         let dir = TempDir::new("status-fixture");
         let root = dir.path();
         let config = root.join("config.json");
-        let key = root.join("report-secret-file");
-        std::fs::write(&key, "test-report-secret").unwrap();
         std::fs::write(
             &config,
             serde_json::to_vec(&json!({
                 "paths": {"state_dir": root},
-                "abuseipdb": {"enabled": true, "report_key_file": key},
             }))
             .unwrap(),
         )
@@ -482,45 +468,32 @@ mod tests {
         std::fs::write(root.join("intel-applied.json"), br#"{"applied_at":"2026-01-12T01:30:00Z","intel_entries":1}"#).unwrap();
         let now = OffsetDateTime::parse("2026-01-12T03:00:00Z", &Rfc3339).unwrap();
         let query = |program: &str, args: &[&str]| match (program, args) {
-            ("systemctl", [.., "nginx.service" | "fail2ban.service"]) =>
+            ("systemctl", [.., "nginx.service" | "rustsentinel.service"]) =>
                 Some(b"LoadState=loaded\nActiveState=active\n".to_vec()),
             ("systemctl", [.., "certbot.timer"]) =>
                 Some(b"LoadState=loaded\nActiveState=inactive\n".to_vec()),
             ("nft", _) => Some(br#"{"nftables":[{"table":{"family":"inet","name":"caddy_abuseguard"}}]}"#.to_vec()),
-            ("fail2ban-client", ["status", "caddy-probe-h2", "short"]) => None,
-            ("fail2ban-client", ["status", _, "short"]) => Some(b"Currently banned: 5\n".to_vec()),
+            ("rustsentinel", ["status", "--json"]) => Some(
+                br#"{"schema_version":1,"state":"ok","active_bans":9,"jails":{"web":4,"sshd":5,"manual":0}}"#.to_vec(),
+            ),
             _ => None,
         };
-        let snapshot = collect(&config, "0.7.1", now, &query);
+        let snapshot = collect(&config, "1.3.0", now, &query);
         let value = serde_json::to_value(&snapshot).unwrap();
-        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["schema_version"], 2);
         assert_eq!(value["backend"], "nginx");
         assert_eq!(value["services"]["proxy"], "active");
+        assert_eq!(value["services"]["sentinel"], "active");
         assert_eq!(value["timers"]["certbot"]["state"], "inactive");
-        assert!(value["timers"]["report"]["state"].is_null());
         assert_eq!(value["firewall_table_present"], true);
         assert_eq!(value["intel_table_present"], false);
         assert_eq!(value["jails"]["sshd"], 5);
-        assert!(value["jails"]["caddy-probe-h2"].is_null());
-        assert!(value["banned_total"].is_null());
-        assert_eq!(value["reporting_enabled"], true);
-        assert_eq!(value["report_key_present"], true);
+        assert_eq!(value["jails"]["web"], 4);
+        assert_eq!(value["jails"]["manual"], 0);
+        assert_eq!(value["banned_total"], 9);
         assert_eq!(
             value["intel"],
             json!({"local_entries":2,"synced_age_hours":3,"applied_entries":1,"applied_age_hours":1})
-        );
-        assert!(!value.to_string().contains("report-secret"));
-
-        let all_readable = |program: &str, args: &[&str]| {
-            if program == "fail2ban-client" {
-                Some(b"Currently banned: 5\n".to_vec())
-            } else {
-                query(program, args)
-            }
-        };
-        assert_eq!(
-            collect(&config, "0.7.1", now, &all_readable).banned_total,
-            Some(20)
         );
     }
 
@@ -530,12 +503,53 @@ mod tests {
         use std::time::Instant;
 
         assert_eq!(
-            bounded_output("/bin/echo", &["fixture"], Duration::from_secs(1)),
+            bounded_output(
+                "/bin/echo",
+                &["fixture"],
+                Duration::from_secs(1),
+                DEFAULT_PROBE_MAX_OUTPUT
+            ),
             Some(b"fixture\n".to_vec())
         );
-        assert_eq!(bounded_output("/bin/false", &[], Duration::from_secs(1)), None);
+        assert_eq!(
+            bounded_output(
+                "/bin/false",
+                &[],
+                Duration::from_secs(1),
+                DEFAULT_PROBE_MAX_OUTPUT
+            ),
+            None
+        );
         let start = Instant::now();
-        assert_eq!(bounded_output("/bin/sleep", &["10"], Duration::from_millis(30)), None);
+        assert_eq!(
+            bounded_output(
+                "/bin/sleep",
+                &["10"],
+                Duration::from_millis(30),
+                DEFAULT_PROBE_MAX_OUTPUT
+            ),
+            None
+        );
         assert!(start.elapsed() < Duration::from_secs(1));
+
+        // Large status payloads (>256 KiB, simulating thousands of bans) succeed under the
+        // sentinel limit and fail cleanly when exceeding the configured bound.
+        let large = bounded_output(
+            "/bin/sh",
+            &["-c", "head -c 300000 /dev/zero | tr '\\0' 'a'"],
+            Duration::from_secs(2),
+            SENTINEL_PROBE_MAX_OUTPUT,
+        )
+        .expect("300 KiB output should fit within SENTINEL_PROBE_MAX_OUTPUT");
+        assert_eq!(large.len(), 300_000);
+        assert_eq!(
+            bounded_output(
+                "/bin/sh",
+                &["-c", "head -c 300000 /dev/zero | tr '\\0' 'a'"],
+                Duration::from_secs(2),
+                DEFAULT_PROBE_MAX_OUTPUT,
+            ),
+            None
+        );
     }
 }

@@ -731,11 +731,12 @@ EOF
 		cat <<'EOF'
 }
 
-# Privacy-trimmed JSON access log consumed by fail2ban filters and the
-# unprivileged behavior analyzer. No URI, query, headers, body, host or
-# forwarded identity is logged.
+# JSON access log consumed by rustsentinel and the unprivileged behavior analyzer.
+# Keeps query-free $uri, $status, $request_method and $http_user_agent alongside
+# G2 tags while omitting query strings, cookies, auth headers and request bodies.
 log_format abuseguard_json escape=json
     '{"ts":$msec,"client_ip":"$remote_addr","proto":"$server_protocol",'
+    '"status":$status,"method":"$request_method","uri":"$uri","ua":"$http_user_agent",'
     '"caddy_abuseguard_site":"protected","caddy_abuseguard_probe":"$abuseguard_probe",'
     '"site_id":"$abuseguard_effective_site_id","source_kind":"$abuseguard_source_kind",'
     '"trap":"$abuseguard_trap","bad_host":"$abuseguard_bad_host",'

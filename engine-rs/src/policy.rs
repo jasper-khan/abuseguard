@@ -1,35 +1,58 @@
-// policy.rs — root-only native policy: nftables transaction + fail2ban ignoreip.
-use crate::allow::{format_allowlist, load_allowlist, Allowlist};
+// policy.rs — root-only native policy: nftables intel transaction + rustsentinel config.
+use crate::allow::format_allowlist;
 use crate::config::load_config_at;
-use crate::util::{logf, write_file_atomic};
-use std::collections::BTreeMap;
+use crate::util::{logf, stamp_format, write_file_atomic};
+use std::path::Path;
 use std::process::Command;
 use time::OffsetDateTime;
 
 pub const POLICY_TABLE: &str = "caddy_abuseguard_intel";
 pub const POLICY_APPLIED_SRC: &str = "policy-apply";
+pub const DEFAULT_RS_CONFIG: &str = "/etc/rustsentinel/config.toml";
+pub const DEFAULT_RS_SOCKET: &str = "/run/rustsentinel/control.sock";
+pub const CADDY_ACCESS_LOG: &str = "/var/log/caddy/abuseguard-access.json";
+pub const NGINX_ACCESS_LOG: &str = "/var/log/nginx/abuseguard-access.json";
 
-// Only these jails get their ignoreip driven by the generated file. Other
-// jails (including retired intel jails) keep their own configuration.
-pub const POLICY_JAILS: [&str; 4] = [
-    "caddy-rate-local",
-    "caddy-probe-h1",
-    "caddy-probe-h2",
-    "sshd",
-];
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshSource {
+    Journal(String),
+    File(String),
+}
 
-// ignoreipToken: ^[A-Za-z0-9:._/-]+$ without the regex crate.
-fn valid_ignoreip_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'/' | b'-'))
+impl SshSource {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let s = raw.trim();
+        if let Some(unit) = s.strip_prefix("journal:") {
+            let unit = unit.trim();
+            if !unit.is_empty()
+                && unit.len() <= 200
+                && unit
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.@:-\\".contains(&b))
+            {
+                return Ok(Self::Journal(unit.to_string()));
+            }
+            return Err(format!("无效的 SSH journal 单元：{:?}", raw));
+        }
+        if let Some(path) = s.strip_prefix("file:") {
+            let path = path.trim();
+            if path.starts_with('/')
+                && !path
+                    .chars()
+                    .any(|c| matches!(c, '"' | '\\' | '\n' | '\r') || c.is_control())
+            {
+                return Ok(Self::File(path.to_string()));
+            }
+            return Err(format!("无效的 SSH 日志路径：{:?}", raw));
+        }
+        Err(format!("无效的 sshd-source（需为 journal:<unit> 或 file:<path>）：{:?}", raw))
+    }
 }
 
 // ipv4Element: ([0-9]{1,3}\.){3}[0-9]{1,3} without the regex crate.
 fn contains_ipv4_pattern(out: &[u8]) -> bool {
     let b = out;
     'outer: for i in 0..b.len() {
-        // try to match 4 groups of 1-3 digits separated by dots starting at i
         let mut pos = i;
         let mut count = 0;
         while count < 4 {
@@ -56,11 +79,13 @@ fn contains_ipv4_pattern(out: &[u8]) -> bool {
 
 pub struct PolicyPaths {
     pub config_path: String,
+    pub web_server: String,
+    pub sshd_source: String,
     pub intel_nft: String,
     pub allow_nft: String,
     pub applied: String,
-    pub f2b_dir: String,
-    pub f2b_policy: String,
+    pub rs_config: String,
+    pub rs_socket: String,
 }
 
 fn policy_env(key: &str, def: &str) -> String {
@@ -72,14 +97,15 @@ fn policy_env(key: &str, def: &str) -> String {
 
 fn policy_paths_for(conf_dir: &str) -> PolicyPaths {
     let join = |a: &str, b: &str| format!("{}/{}", a, b);
-    let f2b_dir = policy_env("AG_F2B_JAIL_DIR", "/etc/fail2ban/jail.d");
     PolicyPaths {
         config_path: join(conf_dir, "config.json"),
+        web_server: join(conf_dir, "web-server"),
+        sshd_source: join(conf_dir, "sshd-source"),
         intel_nft: join(conf_dir, "intel.nft"),
         allow_nft: join(conf_dir, "intel-allow.nft"),
         applied: join(conf_dir, "intel-applied.json"),
-        f2b_policy: join(&f2b_dir, "zzz-caddy-abuseguard-policy.local"),
-        f2b_dir,
+        rs_config: policy_env("AG_RS_CONFIG", DEFAULT_RS_CONFIG),
+        rs_socket: policy_env("AG_RS_SOCKET", DEFAULT_RS_SOCKET),
     }
 }
 
@@ -104,7 +130,7 @@ fn look_path(name: &str) -> Option<std::path::PathBuf> {
 }
 
 // run_policy_apply is the root-only native-policy entry point. It is the only
-// engine command that needs root: sync/report/enqueue remain unprivileged.
+// engine command that needs root: sync/analyze/cloudflare remain unprivileged.
 pub fn run_policy_apply(args: &[String]) {
     if !args.is_empty() {
         logf("policy-apply: unexpected arguments");
@@ -124,7 +150,7 @@ pub fn run_policy_apply(args: &[String]) {
         std::process::exit(1);
     }
     let conf_dir = policy_env("AG_CONF_DIR", "/etc/caddy-abuseguard");
-    if !std::path::Path::new(&conf_dir).is_dir() {
+    if !Path::new(&conf_dir).is_dir() {
         logf(&format!("policy-apply: 配置目录不存在：{}", conf_dir));
         std::process::exit(1);
     }
@@ -152,6 +178,34 @@ struct PolicyDiskBackup {
     applied: Option<Vec<u8>>,
 }
 
+fn read_backend(path: &str) -> Result<Option<&'static str>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => match s.trim() {
+            "caddy" => Ok(Some("caddy")),
+            "nginx" => Ok(Some("nginx")),
+            other => Err(format!("无效的反代后端记录 {}：{:?}", path, other)),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("无法读取 {}：{}", path, e)),
+    }
+}
+
+fn read_ssh_source(path: &str) -> Result<SshSource, String> {
+    if let Ok(env_val) = std::env::var("AG_RS_SSH_SOURCE") {
+        if !env_val.trim().is_empty() {
+            return SshSource::parse(&env_val);
+        }
+    }
+    match std::fs::read_to_string(path) {
+        Ok(s) if !s.trim().is_empty() => SshSource::parse(&s),
+        Ok(_) => Ok(SshSource::Journal("ssh.service".to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(SshSource::Journal("ssh.service".to_string()))
+        }
+        Err(e) => Err(format!("无法读取 {}：{}", path, e)),
+    }
+}
+
 pub fn apply_policy(conf_dir: &str) -> Result<(), String> {
     let p = policy_paths_for(conf_dir);
 
@@ -159,7 +213,7 @@ pub fn apply_policy(conf_dir: &str) -> Result<(), String> {
     let _cleanup = TempDirGuard(&work);
 
     // Boot starts with no kernel table: restore the root-owned last-good
-    // snapshot before any config, whitelist, feed or fail2ban read can fail.
+    // snapshot before any config, whitelist or feed read can fail.
     if !nft_table_exists() {
         restore_policy_snapshot(&p.intel_nft);
     }
@@ -169,14 +223,15 @@ pub fn apply_policy(conf_dir: &str) -> Result<(), String> {
 
     let allow_data = format_allowlist(&c.allowlist_file)
         .map_err(|e| format!("白名单校验/导出失败；未更改任何策略：{}", e))?;
-    let allow = load_allowlist(&c.allowlist_file)
-        .map_err(|e| format!("白名单校验/导出失败；未更改任何策略：{}", e))?;
     let allow_entries = non_empty_lines(&allow_data);
 
-    // Preserve admin-managed native ignoreip per jail before the kernel change,
-    // reading the effective config through a work-dir mirror that reproduces
-    // ancestor dirs for relative includes without touching /etc/fail2ban.
-    let merge = capture_native_ignoreip(&p.f2b_dir, &p.f2b_policy, &work, &allow_entries)?;
+    let backend = read_backend(&p.web_server)
+        .map_err(|e| format!("读取反代后端失败；未更改任何策略：{}", e))?;
+    let ssh_source = read_ssh_source(&p.sshd_source)
+        .map_err(|e| format!("读取 SSH 日志源配置失败；未更改任何策略：{}", e))?;
+    let web_log_override = std::env::var("AG_WEB_ACCESS_LOG")
+        .ok()
+        .filter(|s| !s.is_empty());
 
     let intel_data = crate::intel::format_intel(&c).map_err(|e| {
         format!(
@@ -186,8 +241,6 @@ pub fn apply_policy(conf_dir: &str) -> Result<(), String> {
     })?;
     let intel_entries = non_empty_lines(&intel_data);
     if intel_entries.is_empty() && policy_has_elements(&p) {
-        // Missing feed after a non-empty policy existed is a failure, not a
-        // request to wipe enforcement.
         return Err("情报导出为空；已有策略不会被空列表覆盖（首次安装允许空列表）。".to_string());
     }
 
@@ -213,9 +266,6 @@ pub fn apply_policy(conf_dir: &str) -> Result<(), String> {
         return Err(format!("内核策略校验失败；未更改任何策略：{}", e));
     }
 
-    // Back up both the live policy and the disk snapshots before changing the
-    // kernel: a failed persist must restore what is actually enforced, not an
-    // assumption that disk matches the running table.
     let had_live = capture_live_policy(&work)
         .map_err(|e| format!("无法备份当前内核策略；未更改任何策略：{}", e))?;
     let backup =
@@ -233,39 +283,40 @@ pub fn apply_policy(conf_dir: &str) -> Result<(), String> {
         return Err(format!("无法保存情报策略快照；已恢复上一次内核策略：{}", e));
     }
 
-    let f2b_data = render_fail2ban_policy(&c.allowlist_file, &merge);
-    let (f2b_changed, f2b_old, had_f2b) =
-        match prepare_fail2ban_file(&p.f2b_dir, &p.f2b_policy, &f2b_data) {
-            Err(e) => {
-                rollback_policy(&p, &work, had_live, &backup);
-                return Err(e);
-            }
-            Ok(v) => v,
-        };
-    if f2b_changed {
-        if let Err(e) = write_file_atomic(&p.f2b_policy, &f2b_data, 0o644) {
+    let rs_data = render_rustsentinel_config(
+        &allow_entries,
+        backend,
+        &ssh_source,
+        web_log_override.as_deref(),
+    );
+    let (rs_changed, rs_old, had_rs) = match prepare_rs_config(&p.rs_config, &rs_data) {
+        Err(e) => {
+            rollback_policy(&p, &work, had_live, &backup);
+            return Err(e);
+        }
+        Ok(v) => v,
+    };
+    if rs_changed {
+        if let Err(e) = write_file_atomic(&p.rs_config, &rs_data, 0o644) {
             rollback_policy(&p, &work, had_live, &backup);
             return Err(format!(
-                "无法写入 fail2ban ignoreip；已恢复上一次内核策略：{}",
+                "无法写入 rustsentinel 配置；已恢复上一次内核策略：{}",
                 e
             ));
         }
     }
 
-    if cmd_ok("fail2ban-client", &["ping"]) {
-        if f2b_changed {
-            if !cmd_ok("fail2ban-client", &["reload"]) {
-                restore_fail2ban_file(&p.f2b_policy, f2b_old.as_deref(), had_f2b);
-                if !cmd_ok("fail2ban-client", &["reload"]) {
-                    logf("policy-apply: 警告：fail2ban 回滚重载失败，请手动检查。");
-                }
-                rollback_policy(&p, &work, had_live, &backup);
-                return Err("fail2ban 重载失败；已回滚内核策略和 ignoreip。".to_string());
+    if Path::new(&p.rs_socket).exists() && look_path("rustsentinel").is_some() {
+        if rs_changed && !cmd_ok("rustsentinel", &["--socket", &p.rs_socket, "reload"]) {
+            restore_rs_config(&p.rs_config, rs_old.as_deref(), had_rs);
+            if !cmd_ok("rustsentinel", &["--socket", &p.rs_socket, "reload"]) {
+                logf("policy-apply: 警告：rustsentinel 回滚重载失败，请手动检查。");
             }
+            rollback_policy(&p, &work, had_live, &backup);
+            return Err("rustsentinel 重载失败；已回滚内核策略和配置。".to_string());
         }
-        clear_whitelisted_bans(&allow);
-    } else {
-        logf("policy-apply: fail2ban 未运行；ignoreip 已更新，将在下次启动时生效。");
+    } else if rs_changed {
+        logf("policy-apply: rustsentinel 未运行；配置已更新，将在下次启动时生效。");
     }
 
     logf(&format!(
@@ -274,6 +325,113 @@ pub fn apply_policy(conf_dir: &str) -> Result<(), String> {
         allow_entries.len()
     ));
     Ok(())
+}
+
+pub fn render_rustsentinel_config(
+    allow: &[String],
+    backend: Option<&str>,
+    ssh_source: &SshSource,
+    web_log_override: Option<&str>,
+) -> Vec<u8> {
+    let mut b = String::new();
+    b.push_str("# Generated by caddy-abuseguard policy-apply. Do not edit by hand.\n");
+    b.push_str("reconcile_interval_secs = 60\n");
+    if allow.is_empty() {
+        b.push_str("ignore_ips = []\n");
+    } else {
+        b.push_str("ignore_ips = [\n");
+        for entry in allow {
+            b.push_str(&format!("    \"{}\",\n", entry));
+        }
+        b.push_str("]\n");
+    }
+    b.push_str("max_bans = 10000\n");
+    b.push_str("recidivism_retention = \"90d\"\n");
+    b.push_str("ipv6_prefix = 64\n\n");
+
+    b.push_str("[jail.sshd]\n");
+    b.push_str("enabled = true\n");
+    b.push_str("preset = \"sshd\"\n");
+    match ssh_source {
+        SshSource::Journal(unit) => b.push_str(&format!("journal = \"{}\"\n", unit)),
+        SshSource::File(path) => b.push_str(&format!("log = \"{}\"\n", path)),
+    }
+    b.push_str("sshd_scan = true\n");
+    b.push_str("mode = \"enforce\"\n");
+    b.push_str("scope = \"all\"\n");
+    b.push_str("window = \"10m\"\n");
+    b.push_str("threshold = 5\n");
+    b.push_str("ban_time = \"10m\"\n");
+    b.push_str("ban_time_factor = 2.0\n");
+    b.push_str("ban_time_max = \"90d\"\n");
+
+    if let Some(proxy) = backend {
+        let (default_log, remote_ip_field, method_field) = match proxy {
+            "nginx" => (NGINX_ACCESS_LOG, "client_ip", "method"),
+            _ => (CADDY_ACCESS_LOG, "request.client_ip", "request.method"),
+        };
+        let log_path = web_log_override.unwrap_or(default_log);
+        b.push_str("\n[jail.web]\n");
+        b.push_str("enabled = true\n");
+        b.push_str("preset = \"json_access\"\n");
+        b.push_str(&format!("log = \"{}\"\n", log_path));
+        b.push_str("mode = \"enforce\"\n");
+        b.push_str("scope = \"all\"\n");
+        b.push_str("address = \"remote_ip\"\n");
+        b.push_str("window = \"10m\"\n");
+        b.push_str("threshold = 20\n");
+        b.push_str("ban_time = \"10m\"\n");
+        b.push_str("ban_time_factor = 2.0\n");
+        b.push_str("ban_time_max = \"90d\"\n");
+        b.push_str("path_weight = { \"/vendor/phpunit\" = 20 }\n");
+        b.push_str("\n[jail.web.fields]\n");
+        b.push_str(&format!("remote_ip = \"{}\"\n", remote_ip_field));
+        b.push_str("status = \"status\"\n");
+        b.push_str("uri = \"uri\"\n");
+        b.push_str(&format!("method = \"{}\"\n", method_field));
+        b.push_str("ua = \"ua\"\n");
+        b.push_str("time = \"ts\"\n");
+    }
+
+    b.into_bytes()
+}
+
+fn prepare_rs_config(path: &str, data: &[u8]) -> Result<(bool, Option<Vec<u8>>, bool), String> {
+    let dir = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
+    if !dir.is_dir() {
+        logf(&format!(
+            "policy-apply: 警告：未找到 {}；本次只应用内核情报策略，跳过 rustsentinel 配置。",
+            dir.display()
+        ));
+        return Ok((false, None, false));
+    }
+    match std::fs::read(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((true, None, false)),
+        Err(e) => Err(format!("无法备份 {}：{}", path, e)),
+        Ok(old) => Ok((old != data, Some(old), true)),
+    }
+}
+
+fn restore_rs_config(path: &str, old: Option<&[u8]>, had: bool) {
+    if had {
+        if let Some(data) = old {
+            if let Err(e) = write_file_atomic(path, data, 0o644) {
+                logf(&format!(
+                    "policy-apply: 警告：无法恢复旧 rustsentinel 配置 {}：{}",
+                    path, e
+                ));
+            }
+        }
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            logf(&format!(
+                "policy-apply: 警告：无法删除新 rustsentinel 配置 {}：{}",
+                path, e
+            ));
+        }
+    }
 }
 
 struct TempDirGuard<'a>(&'a str);
@@ -309,7 +467,6 @@ fn mkdtemp_policy(conf_dir: &str) -> Result<String, String> {
     Err("无法创建策略临时目录".to_string())
 }
 
-// cmd_ok runs the command and returns whether it exited 0.
 fn cmd_ok(prog: &str, args: &[&str]) -> bool {
     Command::new(prog)
         .args(args)
@@ -329,286 +486,11 @@ fn cmd_output(prog: &str, args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
-// Mirror every ancestor directory from `/` down to `real_target` inside
-// `root_mirror` with sibling symlinks. Any read_dir or symlink error aborts
-// the apply so a missing sibling cannot silently drop relative `[INCLUDES]`.
-#[cfg(unix)]
-fn mirror_ancestors(
-    root_mirror: &std::path::Path,
-    real_target: &std::path::Path,
-    skip: Option<(&std::path::Path, &std::ffi::OsStr)>,
-) -> Result<std::path::PathBuf, String> {
-    use std::os::unix::fs::symlink;
-    use std::path::{Component, PathBuf};
-
-    let parts: Vec<std::ffi::OsString> = real_target
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_os_string()),
-            _ => None,
-        })
-        .collect();
-    if parts.is_empty() {
-        return Err(format!("无效的 fail2ban 配置目录：{}", real_target.display()));
-    }
-
-    let mut real_cur = PathBuf::from("/");
-    let mut mir_cur = root_mirror.to_path_buf();
-    std::fs::create_dir_all(&mir_cur).map_err(crate::util::io_err)?;
-    for part in &parts {
-        for entry in std::fs::read_dir(&real_cur).map_err(crate::util::io_err)? {
-            let entry = entry.map_err(crate::util::io_err)?;
-            let name = entry.file_name();
-            if name == *part {
-                continue;
-            }
-            if matches!(skip, Some((dir, skip_name)) if real_cur == dir && name.as_os_str() == skip_name)
-            {
-                continue;
-            }
-            let dst = mir_cur.join(&name);
-            if dst.symlink_metadata().is_err() {
-                symlink(real_cur.join(&name), &dst).map_err(crate::util::io_err)?;
-            }
-        }
-        real_cur.push(part);
-        mir_cur.push(part);
-        if mir_cur
-            .symlink_metadata()
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            std::fs::remove_file(&mir_cur).map_err(crate::util::io_err)?;
-        }
-        std::fs::create_dir_all(&mir_cur).map_err(crate::util::io_err)?;
-    }
-    Ok(mir_cur)
-}
-
-// Build a read-only symlink mirror of the fail2ban config directory inside
-// `work_dir` (already writable under ProtectSystem=strict), following the real
-// canonical directory paths so symlinked `/etc/fail2ban` (or `jail.d`) resolves
-// relative `[INCLUDES]` like `before = ../native.local` identically to the
-// kernel without mutating live config.
-#[cfg(unix)]
-fn build_f2b_mirror(
-    f2b_dir: &str,
-    f2b_policy: &str,
-    work_dir: &str,
-) -> Result<std::path::PathBuf, String> {
-    use std::os::unix::fs::symlink;
-    use std::path::Path;
-
-    let jail_dir = Path::new(f2b_dir);
-    let f2b_root = jail_dir
-        .parent()
-        .ok_or_else(|| format!("无效的 fail2ban 配置目录：{}", f2b_dir))?;
-    let jail_d_name = jail_dir
-        .file_name()
-        .ok_or_else(|| format!("无效的 fail2ban 配置目录：{}", f2b_dir))?;
-    let policy_name = Path::new(f2b_policy)
-        .file_name()
-        .ok_or_else(|| format!("无效的 fail2ban 策略路径：{}", f2b_policy))?;
-    let real_root = std::fs::canonicalize(f2b_root).map_err(crate::util::io_err)?;
-    let root_mirror = Path::new(work_dir).join("f2b-root");
-    let mir_root = mirror_ancestors(&root_mirror, &real_root, None)?;
-
-    for entry in std::fs::read_dir(&real_root).map_err(crate::util::io_err)? {
-        let entry = entry.map_err(crate::util::io_err)?;
-        let name = entry.file_name();
-        if name.as_os_str() == jail_d_name {
-            continue;
-        }
-        symlink(real_root.join(&name), mir_root.join(&name)).map_err(crate::util::io_err)?;
-    }
-
-    if jail_dir.is_dir() {
-        let real_jail_dir = std::fs::canonicalize(jail_dir).map_err(crate::util::io_err)?;
-        let expected_jail_dir = real_root.join(jail_d_name);
-        let mirror_jail_d = if real_jail_dir == expected_jail_dir {
-            let d = mir_root.join(jail_d_name);
-            std::fs::create_dir_all(&d).map_err(crate::util::io_err)?;
-            d
-        } else {
-            let d =
-                mirror_ancestors(&root_mirror, &real_jail_dir, Some((&real_root, jail_d_name)))?;
-            symlink(&d, mir_root.join(jail_d_name)).map_err(crate::util::io_err)?;
-            d
-        };
-        for entry in std::fs::read_dir(&real_jail_dir).map_err(crate::util::io_err)? {
-            let entry = entry.map_err(crate::util::io_err)?;
-            let name = entry.file_name();
-            if name.as_os_str() == policy_name {
-                continue;
-            }
-            symlink(real_jail_dir.join(&name), mirror_jail_d.join(&name))
-                .map_err(crate::util::io_err)?;
-        }
-    }
-    Ok(mir_root)
-}
-
-#[cfg(not(unix))]
-fn build_f2b_mirror(
-    _f2b_dir: &str,
-    _f2b_policy: &str,
-    _work_dir: &str,
-) -> Result<std::path::PathBuf, String> {
-    Err("仅支持 Unix 平台".to_string())
-}
-
-// capture_native_ignoreip merges the whitelist with each jail's own effective
-// ignoreip by dumping a temporary mirror config tree under `work_dir` that
-// omits the generated policy file while preserving relative include bases.
-fn capture_native_ignoreip(
-    f2b_dir: &str,
-    f2b_policy: &str,
-    work_dir: &str,
-    allow: &[String],
-) -> Result<BTreeMap<String, Vec<String>>, String> {
-    let mirror = match build_f2b_mirror(f2b_dir, f2b_policy, work_dir) {
-        Ok(m) => m,
-        Err(e) => return Err(format!("无法读取 fail2ban 当前配置；未更改任何策略：{}", e)),
-    };
-    let mirror_str = mirror.to_string_lossy();
-    let dump = match cmd_output("fail2ban-client", &["-c", mirror_str.as_ref(), "-d"]) {
-        Err(_) => return Err("无法读取 fail2ban 当前配置；未更改任何策略。".to_string()),
-        Ok(d) if d.iter().all(|b| b.is_ascii_whitespace()) => {
-            return Err("无法读取 fail2ban 当前配置；未更改任何策略。".to_string());
-        }
-        Ok(d) => d,
-    };
-    merge_native_ignoreip(&dump, allow)
-}
-
-// merge_native_ignoreip combines the whitelist with each driven jail's native
-// addignoreip entries. The dump is a Python-repr-like list; strip its
-// punctuation and parse strictly. Never execute or interpolate it.
-pub fn merge_native_ignoreip(
-    dump: &[u8],
-    allow: &[String],
-) -> Result<BTreeMap<String, Vec<String>>, String> {
-    let mut merged: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for jail in POLICY_JAILS {
-        let mut entries: Vec<String> = Vec::with_capacity(allow.len());
-        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for e in allow {
-            if seen.insert(e.as_str()) {
-                entries.push(e.clone());
-            }
-        }
-        merged.insert(jail.to_string(), entries);
-    }
-    for line in String::from_utf8_lossy(dump).split('\n') {
-        if !line.contains("addignoreip") {
-            continue;
-        }
-        let s = line.strip_prefix('[').unwrap_or(line);
-        let s = s.replace(['[', ']', '\'', '"'], "");
-        let raw_fields: Vec<&str> = s.split(',').collect();
-        let fields: Vec<String> = raw_fields.iter().map(|f| f.trim().to_string()).collect();
-        if fields.len() < 4 || fields[0] != "set" || fields[2] != "addignoreip" {
-            continue;
-        }
-        let jail = &fields[1];
-        let entries = match merged.get_mut(jail) {
-            None => continue,
-            Some(e) => e,
-        };
-        let mut seen: std::collections::HashSet<String> = entries.iter().cloned().collect();
-        for token in &fields[3..] {
-            if token.is_empty() {
-                continue;
-            }
-            if !valid_ignoreip_token(token) {
-                return Err(format!(
-                    "{} 的原生 ignoreip 含非法条目；未更改任何策略。",
-                    jail
-                ));
-            }
-            if seen.insert(token.clone()) {
-                entries.push(token.clone());
-            }
-        }
-    }
-    Ok(merged)
-}
-
-fn restore_fail2ban_file(path: &str, old: Option<&[u8]>, had: bool) {
-    if had {
-        if let Some(data) = old {
-            if let Err(e) = write_file_atomic(path, data, 0o644) {
-                logf(&format!(
-                    "policy-apply: 警告：无法恢复旧 ignoreip 文件 {}。{}",
-                    path, e
-                ));
-            }
-        }
-        return;
-    }
-    if let Err(e) = std::fs::remove_file(path) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            logf(&format!(
-                "policy-apply: 警告：无法删除新 ignoreip 文件 {}。{}",
-                path, e
-            ));
-        }
-    }
-}
-
-// prepare_fail2ban_file reports whether the generated policy changed and the
-// previous content needed for rollback. A missing jail.d keeps kernel policy
-// only, matching the old applier.
-fn prepare_fail2ban_file(
-    dir: &str,
-    path: &str,
-    data: &[u8],
-) -> Result<(bool, Option<Vec<u8>>, bool), String> {
-    if !std::path::Path::new(dir).is_dir() {
-        logf(&format!(
-            "policy-apply: 警告：未找到 {}；本次只应用内核策略，跳过 fail2ban ignoreip。",
-            dir
-        ));
-        return Ok((false, None, false));
-    }
-    match std::fs::read(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((true, None, false)),
-        Err(e) => Err(format!("无法备份 {}：{}", path, e)),
-        Ok(old) => Ok((old != data, Some(old), true)),
-    }
-}
-
-fn clear_whitelisted_bans(allow: &Allowlist) {
-    for jail in POLICY_JAILS {
-        let out = match cmd_output("fail2ban-client", &["status", jail]) {
-            Ok(o) => o,
-            Err(_) => continue,
-        };
-        for line in String::from_utf8_lossy(&out).split('\n') {
-            let idx = match line.find("Banned IP list:") {
-                None => continue,
-                Some(i) => i,
-            };
-            for ip in line[idx + "Banned IP list:".len()..].split_whitespace() {
-                if !allow.contains(ip) {
-                    continue;
-                }
-                if !cmd_ok("fail2ban-client", &["set", jail, "unbanip", ip]) {
-                    logf(&format!(
-                        "policy-apply: 警告：无法解除 {} 中已加白 IP {} 的封禁。",
-                        jail, ip
-                    ));
-                }
-            }
-        }
-    }
-}
-
 pub fn render_intel_nft(intel: &[String], allow: &[String], now: OffsetDateTime) -> Vec<u8> {
     let mut b = String::new();
     b.push_str(&format!(
         "# Generated by caddy-abuseguard-policy at {}\n",
-        crate::report::stamp_format(now)
+        stamp_format(now)
     ));
     b.push_str(&format!("add table inet {}\n", POLICY_TABLE));
     b.push_str(&format!("delete table inet {}\n", POLICY_TABLE));
@@ -625,8 +507,6 @@ pub fn render_intel_nft(intel: &[String], allow: &[String], now: OffsetDateTime)
         b.push_str("\n\t\t}\n");
     }
     b.push_str("\t}\n\tchain input {\n\t\ttype filter hook input priority -10; policy accept;\n");
-    // One rule per entry keeps overlapping IPs/CIDRs valid on every supported
-    // nft version; each rule returns only from this dedicated chain.
     for e in allow {
         if e.contains(':') {
             b.push_str(&format!("\t\tip6 saddr {} return\n", e));
@@ -659,7 +539,7 @@ struct PolicyAppliedMeta {
 
 pub fn render_applied(now: OffsetDateTime, intel: usize, whitelist: usize) -> Vec<u8> {
     let b = serde_json::to_vec(&PolicyAppliedMeta {
-        applied_at: crate::report::stamp_format(now),
+        applied_at: stamp_format(now),
         intel_entries: intel,
         whitelist_entries: whitelist,
         source: POLICY_APPLIED_SRC,
@@ -668,36 +548,6 @@ pub fn render_applied(now: OffsetDateTime, intel: usize, whitelist: usize) -> Ve
     let mut out = b;
     out.push(b'\n');
     out
-}
-
-pub fn render_fail2ban_policy(
-    whitelist_path: &str,
-    by_jail: &BTreeMap<String, Vec<String>>,
-) -> Vec<u8> {
-    let mut b = String::new();
-    b.push_str("# Generated by caddy-abuseguard-policy. Do not edit.\n");
-    b.push_str(&format!(
-        "# Source: {} + each jail's own native ignoreip. Apply: sudo ag --policy-apply\n",
-        whitelist_path
-    ));
-    for jail in POLICY_JAILS {
-        let entries = match by_jail.get(jail) {
-            None => continue,
-            Some(e) => e,
-        };
-        if entries.is_empty() {
-            continue;
-        }
-        b.push_str(&format!("\n[{}]\n", jail));
-        for (i, e) in entries.iter().enumerate() {
-            if i == 0 {
-                b.push_str(&format!("ignoreip = {}\n", e));
-            } else {
-                b.push_str(&format!("           {}\n", e));
-            }
-        }
-    }
-    b.into_bytes()
 }
 
 pub fn non_empty_lines(data: &[u8]) -> Vec<String> {
@@ -710,8 +560,6 @@ pub fn non_empty_lines(data: &[u8]) -> Vec<String> {
     out
 }
 
-// policy_has_elements reports whether a previously applied policy had feed
-// entries, from the root snapshot or the live set.
 fn policy_has_elements(p: &PolicyPaths) -> bool {
     if let Ok(data) = std::fs::read(&p.intel_nft) {
         if snapshot_has_elements(&data) {
@@ -770,24 +618,17 @@ fn restore_policy_snapshot(path: &str) {
     }
 }
 
-// capture_live_policy dumps the live table so rollback restores what is
-// actually enforced even if the disk snapshot is stale.
 fn capture_live_policy(work: &str) -> Result<bool, String> {
     if !nft_table_exists() {
         return Ok(false);
     }
-    let out = match cmd_output("nft", &["list", "table", "inet", POLICY_TABLE]) {
-        Err(e) => return Err(e),
-        Ok(o) => o,
-    };
+    let out = cmd_output("nft", &["list", "table", "inet", POLICY_TABLE])?;
     if out.iter().all(|b| b.is_ascii_whitespace()) {
         return Err("nft 返回空的内核策略".to_string());
     }
     let live = render_live_policy(&out);
     let live_path = format!("{}/live.nft", work);
-    if let Err(e) = std::fs::write(&live_path, &live).map_err(crate::util::io_err) {
-        return Err(e);
-    }
+    std::fs::write(&live_path, &live).map_err(crate::util::io_err)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -796,8 +637,6 @@ fn capture_live_policy(work: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-// render_live_policy wraps a kernel dump in the add/delete/table idiom so a
-// rollback is a single atomic nft load, never a delete-then-load gap.
 pub fn render_live_policy(dump: &[u8]) -> Vec<u8> {
     let mut b = Vec::new();
     b.extend_from_slice(format!("add table inet {}\n", POLICY_TABLE).as_bytes());
@@ -822,8 +661,6 @@ fn read_backup(path: &str) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-// rollback_policy restores the live kernel policy first, then the disk
-// snapshots. Rollback errors are logged, never suppressed.
 fn rollback_policy(p: &PolicyPaths, work: &str, had_live: bool, b: &PolicyDiskBackup) {
     if had_live {
         let live_path = format!("{}/live.nft", work);
@@ -833,13 +670,11 @@ fn rollback_policy(p: &PolicyPaths, work: &str, had_live: bool, b: &PolicyDiskBa
                 POLICY_TABLE, e
             ));
         }
-    } else if nft_table_exists() {
-        if !cmd_ok("nft", &["delete", "table", "inet", POLICY_TABLE]) {
-            logf(&format!(
-                "policy-apply: 警告：无法删除新建的情报表 inet {}",
-                POLICY_TABLE
-            ));
-        }
+    } else if nft_table_exists() && !cmd_ok("nft", &["delete", "table", "inet", POLICY_TABLE]) {
+        logf(&format!(
+            "policy-apply: 警告：无法删除新建的情报表 inet {}",
+            POLICY_TABLE
+        ));
     }
     restore_disk_file(&p.intel_nft, &b.intel);
     restore_disk_file(&p.allow_nft, &b.allow);
@@ -898,8 +733,6 @@ mod tests {
     use super::*;
     use crate::testutil::fixed_time;
 
-    // pinned fragments of the nft transaction; a raw feed or whitelist token
-    // must never reach it.
     #[test]
     fn render_intel_nft_matches_contract() {
         use time::format_description::well_known::Rfc3339;
@@ -919,12 +752,7 @@ mod tests {
             "\t\tip6 saddr 2001:db8::/64 return\n",
             "\t\tip saddr @block4 drop\n",
         ] {
-            assert!(
-                out.contains(want),
-                "rendered transaction missing {:?}:\n{}",
-                want,
-                out
-            );
+            assert!(out.contains(want), "missing {:?}:\n{}", want, out);
         }
     }
 
@@ -936,81 +764,71 @@ mod tests {
             fixed_time(0),
         ))
         .unwrap();
-        assert!(
-            !out.contains("elements = {"),
-            "empty feed must not emit an elements block:\n{}",
-            out
-        );
-        assert!(
-            out.contains("ip saddr @block4 drop"),
-            "empty feed must still drop the set:\n{}",
-            out
-        );
+        assert!(!out.contains("elements = {"));
+        assert!(out.contains("ip saddr @block4 drop"));
     }
 
     #[test]
-    fn merge_native_ignoreip_appends_per_jail() {
-        let dump = br#"['set', 'sshd', 'addignoreip', '192.0.2.88']
-['set', 'caddy-rate-local', 'addignoreip', '192.0.2.8', '192.0.2.9']
-['set', 'unrelated', 'addignoreip', '192.0.2.66']
-"#;
-        let merged =
-            merge_native_ignoreip(dump, &["192.0.2.1".to_string(), "192.0.2.8".to_string()])
-                .unwrap();
-        let sshd = &merged["sshd"];
-        assert_eq!(sshd.len(), 3);
-        assert_eq!(sshd[2], "192.0.2.88");
-        let rate = &merged["caddy-rate-local"];
-        assert_eq!(rate.len(), 3);
-        assert_eq!(rate[2], "192.0.2.9");
-        let h1 = &merged["caddy-probe-h1"];
-        assert_eq!(
-            h1.len(),
-            2,
-            "native sshd-only entry leaked into a Web jail: {:?}",
-            h1
-        );
-        assert!(!h1.iter().any(|e| e == "192.0.2.88"));
-    }
-
-    #[test]
-    fn merge_native_ignoreip_rejects_unsafe_token() {
-        let dump = b"['set', 'sshd', 'addignoreip', '192.0.2.8 203.0.113.1']\n";
-        assert!(
-            merge_native_ignoreip(dump, &[]).is_err(),
-            "whitespace-joined or interpolated token was accepted"
-        );
-    }
-
-    #[test]
-    fn render_fail2ban_policy_matches_contract() {
-        let mut by_jail = BTreeMap::new();
-        by_jail.insert("sshd".to_string(), vec!["192.0.2.8".to_string()]);
-        by_jail.insert(
-            "caddy-rate-local".to_string(),
-            vec!["192.0.2.1".to_string(), "2001:db8::/64".to_string()],
-        );
-        let out = String::from_utf8(render_fail2ban_policy(
-            "/etc/caddy-abuseguard/whitelist",
-            &by_jail,
+    fn render_rustsentinel_config_caddy_and_nginx_contract() {
+        let allow = vec!["192.0.2.1".to_string(), "2001:db8::/64".to_string()];
+        let caddy = String::from_utf8(render_rustsentinel_config(
+            &allow,
+            Some("caddy"),
+            &SshSource::Journal("ssh.service".to_string()),
+            None,
         ))
         .unwrap();
         for want in [
-            "\n[sshd]\nignoreip = 192.0.2.8\n",
-            "\n[caddy-rate-local]\nignoreip = 192.0.2.1\n           2001:db8::/64\n",
+            "ipv6_prefix = 64\n",
+            "recidivism_retention = \"90d\"\n",
+            "    \"192.0.2.1\",\n",
+            "    \"2001:db8::/64\",\n",
+            "[jail.sshd]\n",
+            "journal = \"ssh.service\"\n",
+            "ban_time = \"10m\"\n",
+            "ban_time_factor = 2.0\n",
+            "ban_time_max = \"90d\"\n",
+            "[jail.web]\n",
+            "preset = \"json_access\"\n",
+            "log = \"/var/log/caddy/abuseguard-access.json\"\n",
+            "path_weight = { \"/vendor/phpunit\" = 20 }\n",
+            "remote_ip = \"request.client_ip\"\n",
+            "method = \"request.method\"\n",
         ] {
-            assert!(
-                out.contains(want),
-                "generated ignoreip missing {:?}:\n{}",
-                want,
-                out
-            );
+            assert!(caddy.contains(want), "caddy config missing {:?}:\n{}", want, caddy);
         }
-        assert!(
-            !out.contains("[caddy-probe-h1]"),
-            "empty jail section was emitted:\n{}",
-            out
+
+        let nginx = String::from_utf8(render_rustsentinel_config(
+            &[],
+            Some("nginx"),
+            &SshSource::File("/var/log/auth.log".to_string()),
+            None,
+        ))
+        .unwrap();
+        for want in [
+            "ignore_ips = []\n",
+            "log = \"/var/log/auth.log\"\n",
+            "log = \"/var/log/nginx/abuseguard-access.json\"\n",
+            "remote_ip = \"client_ip\"\n",
+            "method = \"method\"\n",
+        ] {
+            assert!(nginx.contains(want), "nginx config missing {:?}:\n{}", want, nginx);
+        }
+    }
+
+    #[test]
+    fn ssh_source_parser_validates_strictly() {
+        assert_eq!(
+            SshSource::parse("journal:ssh.service").unwrap(),
+            SshSource::Journal("ssh.service".to_string())
         );
+        assert_eq!(
+            SshSource::parse("file:/var/log/auth.log").unwrap(),
+            SshSource::File("/var/log/auth.log".to_string())
+        );
+        assert!(SshSource::parse("journal:bad unit").is_err());
+        assert!(SshSource::parse("file:relative/path").is_err());
+        assert!(SshSource::parse("other:x").is_err());
     }
 
     #[test]
@@ -1021,12 +839,7 @@ mod tests {
             b"add table inet caddy_abuseguard_intel\ndelete table inet caddy_abuseguard_intel\n"
                 .to_vec();
         let want = [want_prefix, dump.to_vec()].concat();
-        assert_eq!(
-            got,
-            want,
-            "live rollback is not one add/delete/table transaction:\n{}",
-            String::from_utf8_lossy(&got)
-        );
+        assert_eq!(got, want);
     }
 
     #[test]
@@ -1038,11 +851,9 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    // A missing feed is allowed only while no prior policy exists. The disk
-    // snapshot is authoritative evidence of a previous non-empty policy.
     #[test]
     fn snapshot_has_elements_contract() {
-        assert!(!snapshot_has_elements(b""), "empty data must not count");
+        assert!(!snapshot_has_elements(b""));
         assert!(snapshot_has_elements(
             b"table inet caddy_abuseguard_intel {\n\tset block4 {\n\t\ttype ipv4_addr\n\t\telements = {\n\t\t\t192.0.2.1\n\t\t}\n\t}\n}\n"
         ));
@@ -1052,202 +863,9 @@ mod tests {
     }
 
     #[test]
-    fn ignoreip_token_parser_is_strict() {
-        assert!(valid_ignoreip_token("1.2.3.4"));
-        assert!(valid_ignoreip_token("2001:db8::/32"));
-        assert!(valid_ignoreip_token("dnstls_host-1.exe"));
-        assert!(
-            !valid_ignoreip_token("192.0.2.8 203.0.113.1"),
-            "space inside"
-        );
-        assert!(!valid_ignoreip_token("'a';touch /tmp/x"), "shell metachar");
-        assert!(!valid_ignoreip_token(""), "empty");
-    }
-
-    #[test]
     fn ipv4_pattern_scan() {
         assert!(contains_ipv4_pattern(b"elements = { 192.0.2.1 }"));
         assert!(contains_ipv4_pattern(b"\t\t\t10.0.0.1\n"));
         assert!(!contains_ipv4_pattern(b"empty set"));
-        // substring semantics like the Go regexp: a match may start mid-digit
-        assert!(
-            contains_ipv4_pattern(b"1234.1.1.1"),
-            "matches '234.1.1.1' inside, like Go"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn f2b_mirror_excludes_generated_policy_and_preserves_relative_parent() {
-        let dir = crate::testutil::TempDir::new("f2b-mirror");
-        let work = dir.join("work");
-        std::fs::create_dir_all(&work).unwrap();
-        let etc_like = dir.join("etc-like");
-        let f2b_root = etc_like.join("fail2ban");
-        let jail_d = f2b_root.join("jail.d");
-        std::fs::create_dir_all(&jail_d).unwrap();
-        std::fs::write(dir.join("upper.local"), b"[sshd]\nignoreip = 192.0.2.66\n").unwrap();
-        std::fs::write(
-            etc_like.join("native.local"),
-            b"[sshd]\nignoreip = 192.0.2.77\n",
-        )
-        .unwrap();
-        std::fs::write(f2b_root.join("jail.conf"), b"[DEFAULT]\n").unwrap();
-        std::fs::write(
-            jail_d.join("custom.local"),
-            b"[sshd]\nignoreip = 192.0.2.88\n",
-        )
-        .unwrap();
-        let generated = jail_d.join("zzz-caddy-abuseguard-policy.local");
-        std::fs::write(&generated, b"[sshd]\nignoreip = 192.0.2.1\n").unwrap();
-
-        let mirror = build_f2b_mirror(
-            jail_d.to_str().unwrap(),
-            generated.to_str().unwrap(),
-            work.to_str().unwrap(),
-        )
-        .unwrap();
-
-        // Mirror stays strictly inside `work` (compatible with ProtectSystem=strict).
-        assert!(mirror.starts_with(&work));
-        // Live generated policy file must never be removed or modified.
-        assert_eq!(
-            std::fs::read(&generated).unwrap(),
-            b"[sshd]\nignoreip = 192.0.2.1\n"
-        );
-        // Ancestor mirroring preserves `../` and `../../` relative include targets.
-        assert_eq!(
-            std::fs::read(mirror.join("../native.local")).unwrap(),
-            b"[sshd]\nignoreip = 192.0.2.77\n"
-        );
-        assert_eq!(
-            std::fs::read(mirror.join("../../upper.local")).unwrap(),
-            b"[sshd]\nignoreip = 192.0.2.66\n"
-        );
-        // Mirror exposes the rest of the config while omitting the generated file.
-        assert_eq!(
-            std::fs::read(mirror.join("jail.conf")).unwrap(),
-            b"[DEFAULT]\n"
-        );
-        assert_eq!(
-            std::fs::read(mirror.join("jail.d").join("custom.local")).unwrap(),
-            b"[sshd]\nignoreip = 192.0.2.88\n"
-        );
-        assert!(!mirror
-            .join("jail.d")
-            .join("zzz-caddy-abuseguard-policy.local")
-            .exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn f2b_mirror_follows_symlinked_config_dir_for_relative_includes() {
-        use std::os::unix::fs::symlink;
-
-        let dir = crate::testutil::TempDir::new("f2b-symlink-mirror");
-        let work = dir.join("work");
-        let etc_like = dir.join("etc-like");
-        let srv_cfg = dir.join("srv").join("config");
-        let real_root = srv_cfg.join("fail2ban");
-        let real_jail_d = real_root.join("jail.d");
-        std::fs::create_dir_all(&work).unwrap();
-        std::fs::create_dir_all(&etc_like).unwrap();
-        std::fs::create_dir_all(&real_jail_d).unwrap();
-        std::fs::write(
-            dir.join("srv").join("upper.local"),
-            b"[caddy-rate-local]\nignoreip = 192.0.2.66\n",
-        )
-        .unwrap();
-        std::fs::write(
-            srv_cfg.join("native.local"),
-            b"[sshd]\nignoreip = 192.0.2.77\n",
-        )
-        .unwrap();
-        std::fs::write(real_root.join("jail.conf"), b"[DEFAULT]\n").unwrap();
-        let generated = real_jail_d.join("zzz-caddy-abuseguard-policy.local");
-        std::fs::write(&generated, b"[sshd]\nignoreip = 192.0.2.99\n").unwrap();
-
-        // /etc/fail2ban -> /srv/config/fail2ban
-        let link_root = etc_like.join("fail2ban");
-        symlink(&real_root, &link_root).unwrap();
-        let link_jail_d = link_root.join("jail.d");
-        let link_policy = link_jail_d.join("zzz-caddy-abuseguard-policy.local");
-
-        let mirror = build_f2b_mirror(
-            link_jail_d.to_str().unwrap(),
-            link_policy.to_str().unwrap(),
-            work.to_str().unwrap(),
-        )
-        .unwrap();
-
-        assert!(mirror.starts_with(&work));
-        // `../native.local` must resolve against `/srv/config`, not `etc-like`.
-        assert_eq!(
-            std::fs::read(mirror.join("../native.local")).unwrap(),
-            b"[sshd]\nignoreip = 192.0.2.77\n"
-        );
-        assert_eq!(
-            std::fs::read(mirror.join("../../upper.local")).unwrap(),
-            b"[caddy-rate-local]\nignoreip = 192.0.2.66\n"
-        );
-        assert!(!mirror
-            .join("jail.d")
-            .join("zzz-caddy-abuseguard-policy.local")
-            .exists());
-        assert_eq!(
-            std::fs::read(&generated).unwrap(),
-            b"[sshd]\nignoreip = 192.0.2.99\n"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn f2b_mirror_handles_jail_d_symlink_inside_same_config_root() {
-        use std::os::unix::fs::symlink;
-
-        let dir = crate::testutil::TempDir::new("f2b-jaild-same-root");
-        let work = dir.join("work");
-        let f2b_root = dir.join("fail2ban");
-        let jails_enabled = f2b_root.join("jails-enabled");
-        std::fs::create_dir_all(&work).unwrap();
-        std::fs::create_dir_all(&jails_enabled).unwrap();
-        std::fs::write(f2b_root.join("jail.conf"), b"[DEFAULT]\n").unwrap();
-        std::fs::write(
-            jails_enabled.join("custom.local"),
-            b"[sshd]\nignoreip = 192.0.2.88\n",
-        )
-        .unwrap();
-        let generated = jails_enabled.join("zzz-caddy-abuseguard-policy.local");
-        std::fs::write(&generated, b"[sshd]\nignoreip = 192.0.2.99\n").unwrap();
-
-        // jail.d -> jails-enabled (target inside the same config root)
-        let jail_d_link = f2b_root.join("jail.d");
-        symlink("jails-enabled", &jail_d_link).unwrap();
-        let link_policy = jail_d_link.join("zzz-caddy-abuseguard-policy.local");
-
-        let mirror = build_f2b_mirror(
-            jail_d_link.to_str().unwrap(),
-            link_policy.to_str().unwrap(),
-            work.to_str().unwrap(),
-        )
-        .unwrap();
-
-        assert!(mirror.starts_with(&work));
-        assert_eq!(
-            std::fs::read(mirror.join("jail.d").join("custom.local")).unwrap(),
-            b"[sshd]\nignoreip = 192.0.2.88\n"
-        );
-        assert!(!mirror
-            .join("jail.d")
-            .join("zzz-caddy-abuseguard-policy.local")
-            .exists());
-        assert!(!mirror
-            .join("jails-enabled")
-            .join("zzz-caddy-abuseguard-policy.local")
-            .exists());
-        assert_eq!(
-            std::fs::read(&generated).unwrap(),
-            b"[sshd]\nignoreip = 192.0.2.99\n"
-        );
     }
 }

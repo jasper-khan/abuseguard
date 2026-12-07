@@ -209,11 +209,6 @@ impl ShellBackend {
                 Some(format!("{}\n{}\n", p1, p2)),
             ),
             PendingAction::SyncIntel => self.run_raw(&["--tui-action", "sync-intel"], None),
-            PendingAction::FlushReport => self.run_raw(&["--tui-action", "flush-report"], None),
-            PendingAction::SetAbuseKey { key } => {
-                self.run_raw(&["--tui-action", "abuse-key"], Some(format!("{}\n", key)))
-            }
-            PendingAction::ToggleReport => self.run_raw(&["--tui-action", "toggle-report"], None),
             PendingAction::ViewRuleset
             | PendingAction::WhitelistEdit
             | PendingAction::Update

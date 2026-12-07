@@ -9,8 +9,6 @@ pub const DEFAULT_CONFIG_PATH: &str = "/etc/caddy-abuseguard/config.json";
 pub struct PathsCfg {
     #[serde(default)]
     pub state_dir: String,
-    #[serde(default)]
-    pub reports_dir: String,
 }
 
 fn default_true() -> bool {
@@ -63,20 +61,6 @@ pub struct IntelCfg {
     pub max_entries: i64,
     #[serde(default)]
     pub sources: Vec<IntelSourceCfg>,
-}
-
-#[derive(serde::Deserialize, Default, Debug, Clone)]
-pub struct AbuseCfg {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub report_url: String,
-    #[serde(default)]
-    pub report_key_file: String,
-    #[serde(default)]
-    pub daily_report_cap: i64,
-    #[serde(default)]
-    pub dedupe_window: String,
 }
 
 #[derive(serde::Deserialize, Default, Debug, Clone)]
@@ -225,8 +209,6 @@ pub struct Config {
     #[serde(default)]
     pub intel: IntelCfg,
     #[serde(default)]
-    pub abuseipdb: AbuseCfg,
-    #[serde(default)]
     pub analyzer: AnalyzerCfg,
     #[serde(default)]
     pub cloudflare: CloudflareCfg,
@@ -248,9 +230,6 @@ pub fn load_config_at(path: &str) -> Result<Config, String> {
     let mut c: Config = serde_json::from_slice(&b).map_err(io_err)?;
     if c.paths.state_dir.is_empty() {
         c.paths.state_dir = "/var/lib/caddy-abuseguard".to_string();
-    }
-    if c.paths.reports_dir.is_empty() {
-        c.paths.reports_dir = format!("{}/reports", c.paths.state_dir);
     }
     if c.allowlist_file.is_empty() {
         c.allowlist_file = "/etc/caddy-abuseguard/whitelist".to_string();

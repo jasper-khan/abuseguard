@@ -436,12 +436,17 @@ remove_owned_packages() {
 log "停止并移除 AbuseGuard 组件"
 run "systemctl disable --now caddy-abuseguard-policy.service >/dev/null 2>&1 || true"
 run "systemctl disable --now caddy-abuseguard-firewall.service >/dev/null 2>&1 || true"
+run "systemctl disable --now rustsentinel.service >/dev/null 2>&1 || true"
 # Best-effort deletes of our own tables; do not depend on a successful list
 # (nft has crashed on large dumps, which would leave the table enforced).
 run "nft delete table inet caddy_abuseguard_intel >/dev/null 2>&1 || true" || exit 1
 run "nft delete table inet caddy_abuseguard >/dev/null 2>&1 || true" || exit 1
+run "nft delete table inet rustsentinel >/dev/null 2>&1 || true" || exit 1
 remove_file /etc/systemd/system/caddy-abuseguard-policy.service
 remove_file /etc/systemd/system/caddy-abuseguard-firewall.service
+remove_file /etc/systemd/system/rustsentinel.service.d/10-abuseguard.conf
+run "rmdir /etc/systemd/system/rustsentinel.service.d 2>/dev/null || true"
+remove_file /etc/rustsentinel/config.toml
 for u in caddy-abuseguard-report.timer caddy-abuseguard-report.service \
          caddy-abuseguard-sync.timer caddy-abuseguard-sync.service \
          caddy-abuseguard-analyze.service \
@@ -455,6 +460,7 @@ remove_file /etc/systemd/system/caddy-abuseguard-sync.timer
 remove_file /etc/systemd/system/caddy-abuseguard-analyze.service
 remove_file /etc/systemd/system/caddy-abuseguard-cloudflare.service
 remove_file /etc/systemd/system/caddy-abuseguard-cloudflare.timer
+# Clean any legacy fail2ban files left by pre-RustSentinel versions.
 remove_file /etc/fail2ban/jail.d/caddy-abuseguard.local
 remove_file /etc/fail2ban/jail.d/zz-caddy-abuseguard-report.local
 remove_file "$POLICY_F2B"
@@ -615,23 +621,6 @@ fi
 
 # --- 4) reload/validate ------------------------------------------------------
 run "systemctl daemon-reload"
-if [ "$DRY" = 1 ]; then
-	echo "  would: 校验 /etc/fail2ban 配置并重启重载 fail2ban（使残留 jail 恢复原有动作）"
-elif systemctl is-active --quiet fail2ban.service 2>/dev/null; then
-	f2b_cli="$(PATH="/usr/local/bin:$PATH" command -v fail2ban-client 2>/dev/null || true)"
-	if [ -n "$f2b_cli" ] && "$f2b_cli" -t >/dev/null 2>&1; then
-		# A plain reload stops removed AbuseGuard actions without attaching a
-		# differently named default action (e.g. sshd returning to nftables).
-		if "$f2b_cli" reload --restart >/dev/null 2>&1 \
-			|| systemctl restart fail2ban.service >/dev/null 2>&1; then
-			log "已重载 fail2ban（残留 jail 已恢复原有动作）。"
-		else
-			warn "fail2ban 重载/重启失败，请手动检查：sudo fail2ban-client -t && sudo systemctl restart fail2ban"
-		fi
-	else
-		warn "清理后 /etc/fail2ban 配置校验未通过，未重载 fail2ban；请手动检查：sudo fail2ban-client -t"
-	fi
-fi
 if [ "$PROXY_MODE" = caddy ] && [ "$DRY" != 1 ] && [ -x "$CADDY_BIN" ] && [ -f "$CADDYFILE" ]; then
 	if validate_caddyfile "$CADDYFILE" >/dev/null 2>&1; then
 		systemctl reload caddy >/dev/null 2>&1 || systemctl restart caddy >/dev/null 2>&1 || true

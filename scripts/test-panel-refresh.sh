@@ -77,7 +77,6 @@ panel_footer() { :; }
 pause() { :; }
 sites_lines() { :; }
 cf_is_set() { return 1; }
-reporting_state() { echo off; }
 firewall_running() { return 0; }
 firewall_ports() { :; }
 firewall_check_conflicts() { :; }
@@ -94,9 +93,6 @@ firewall_apply() { echo 'action:apply'; }
 firewall_policy_load() { fw_ipv4_in=1; fw_ipv6_in=0; }
 firewall_toggle_family() { echo "action:family-$1"; }
 act_sync() { echo 'action:sync'; }
-act_flush() { echo 'action:flush'; }
-act_key() { echo 'action:key'; }
-act_toggle() { echo 'action:toggle'; }
 act_logs() { echo 'action:logs'; }
 ssh_current_ports() { echo 22; }
 ssh_auth_state() { echo on; }
@@ -112,7 +108,7 @@ printf '1\n' | menu
 printf '2\n3\n0\n' | menu
 printf '3\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n0\n' | menu
 printf '4\n1\n2\n3\n4\n5\n6\n0\n' | menu
-printf '5\n1\n2\n3\n4\n0\n' | menu
+printf '5\n1\n0\n' | menu
 printf '6\n1\n2\n3\n0\n' | menu
 for category in 2 3 4 5 6; do
 	printf '%s\n0\n' "$category" | menu
@@ -123,7 +119,7 @@ done
 NAVIGATION
 )"
 actions="$(printf '%s\n' "$navigation" | sed -n 's/^action://p')"
-expected=$'status\ncftoken\nport-open\nport-close\nfamily-ipv4\nfamily-ipv6\nbanned\nban\nunban\nwhitelist\nrules\napply\nssh-port\nssh-passwordauthentication\nssh-pubkeyauthentication\nssh-key-add\nssh-key-remove\nssh-password\nsync\nflush\nkey\ntoggle\nlogs\nupdate\nuninstall'
+expected=$'status\ncftoken\nport-open\nport-close\nfamily-ipv4\nfamily-ipv6\nbanned\nban\nunban\nwhitelist\nrules\napply\nssh-port\nssh-passwordauthentication\nssh-pubkeyauthentication\nssh-key-add\nssh-key-remove\nssh-password\nsync\nlogs\nupdate\nuninstall'
 [ "$actions" = "$expected" ] || { printf 'unexpected menu actions:\n%s\n' "$actions" >&2; exit 1; }
 
 # The firewall page must resolve the intel table from a terse ruleset listing:
@@ -222,19 +218,18 @@ panel_pause() { :; }
 sites_lines() { printf '%s\t%s\n' "example.com" "127.0.0.1:3000"; }
 panel_status_snapshot() {
 	cat <<'JSON'
-{"schema_version":1,"backend":"caddy","services":{"proxy":"inactive","fail2ban":"active"},"timers":{"report":{"state":"inactive"},"sync":{"state":"active","next":"Tue 2026-11-04 03:00:00 CST"}},"jails":{"caddy-rate-local":158,"caddy-probe-h1":0,"caddy-probe-h2":0,"sshd":null}}
+{"schema_version":2,"backend":"caddy","services":{"proxy":"inactive","sentinel":"active"},"timers":{"sync":{"state":"active","next":"Tue 2026-11-04 03:00:00 CST"}},"jails":{"web":158,"sshd":null,"manual":0}}
 JSON
 }
 status="$(act_status | sed $'s/\033\\[[0-9;]*m//g')"
-count_rows="$(printf '%s\n' "$status" | grep -E '^ +(caddy-(rate-local|probe-h[12])|sshd) +[0-9]+$')"
+count_rows="$(printf '%s\n' "$status" | grep -E '^ +(web|sshd|manual) +[0-9]+$')"
 # Every count row must end in the same column: 3 leading + 24 label + 7 count.
 [ "$(printf '%s\n' "$count_rows" | awk '{print length($0)}' | sort -u)" = 34 ]
-[ "$(printf '%s\n' "$count_rows" | wc -l)" -eq 3 ]
+[ "$(printf '%s\n' "$count_rows" | wc -l)" -eq 2 ]
 [ "$(printf '%s\n' "$status" | grep -cE 'sshd +未知' || true)" -eq 1 ]
 [ "$(printf '%s\n' "$status" | grep -cE 'caddy +未运行' || true)" -eq 1 ]
-[ "$(printf '%s\n' "$status" | grep -cE 'fail2ban +运行中' || true)" -eq 1 ]
+[ "$(printf '%s\n' "$status" | grep -cE 'rustsentinel +运行中' || true)" -eq 1 ]
 [ "$(printf '%s\n' "$status" | grep -cE 'example\.com +→ 127\.0\.0\.1:3000' || true)" -eq 1 ]
-[ "$(printf '%s\n' "$status" | grep -cE '上报队列冲刷 +未启用' || true)" -eq 1 ]
 [ "$(printf '%s\n' "$status" | grep -cE '威胁情报同步 +已启用（下次 Tue 2026-11-04 03:00:00 CST）' || true)" -eq 1 ]
 for h in 服务 站点 封禁; do
 	[ "$(printf '%s\n' "$status" | grep -cE "^ +$h\$" || true)" -eq 1 ]
@@ -270,7 +265,7 @@ panel_row() { printf '%s\n' "$1" | sed $'s/\033\\[[0-9;]*m//g'; }
 ENGINE=:
 panel_status_snapshot() {
 	cat <<'JSON'
-{"schema_version":1,"backend":"nginx","services":{"proxy":"active","fail2ban":"active"},"banned_total":0,"reporting_enabled":false,"firewall_table_present":true,"intel_table_present":true}
+{"schema_version":2,"backend":"nginx","services":{"proxy":"active","sentinel":"active"},"banned_total":0,"firewall_table_present":true,"intel_table_present":true}
 JSON
 }
 systemctl() { return 1; }
@@ -288,7 +283,7 @@ act_logs
 NGINX
 )"
 header_view="${nginx_view%%=== status ===*}"
-printf '%s\n' "$header_view" | grep -F '正常（Nginx / Fail2Ban / 防火墙）' >/dev/null
+printf '%s\n' "$header_view" | grep -F '正常（Nginx / RustSentinel / 防火墙）' >/dev/null
 if printf '%s\n' "$header_view" | grep -F 'Caddy' >/dev/null; then exit 1; fi
 status_view="${nginx_view#*=== status ===}"; status_view="${status_view%%=== sites ===*}"
 printf '%s\n' "$status_view" | grep -E '^ +nginx +运行中$' >/dev/null
@@ -383,19 +378,18 @@ tui_tmp="$(mktemp -d)"
 	ssh_auth_state() { echo on; }
 	root_password_login_ready() { return 0; }
 	root_key_login_ready() { return 0; }
-	reporting_state() { echo off; }
-	JAILS="sshd"
-	fail2ban-client() {
-		printf '   `- Banned IP list:\t192.0.2.3 2001:db8::1\n'
+	JAILS="web sshd manual"
+	rustsentinel() {
+		printf '{"schema_version":1,"daemon":"running","state":"ok","bans":[{"jail":"sshd","ip":"192.0.2.3"},{"jail":"sshd","ip":"2001:db8::/64"}]}\n'
 	}
 	panel_out="$(tui_data panel)"
 	[ "$(printf '%s' "$panel_out" | jq -r '.whitelist | join(",")')" = '127.0.0.0/8,::1' ]
-	[ "$(printf '%s' "$panel_out" | jq -r '.banned | map(.ip) | join(",")')" = '192.0.2.3,2001:db8::1' ]
+	[ "$(printf '%s' "$panel_out" | jq -r '.banned | map(.ip) | join(",")')" = '192.0.2.3,2001:db8::/64' ]
 
 	# Large banned list (>200 KiB JSON, exceeding Linux 128 KiB MAX_ARG_STRLEN).
-	big_ips="$(awk 'BEGIN { for (i = 0; i < 5000; i++) printf "198.51.%d.%d ", int(i / 256), i % 256 }')"
-	fail2ban-client() {
-		printf '   `- Banned IP list:\t%s\n' "$big_ips"
+	big_json="$(awk 'BEGIN { printf "{\"bans\":["; for (i = 0; i < 5000; i++) printf "%s{\"jail\":\"web\",\"ip\":\"198.51.%d.%d\"}", (i?",":""), int(i / 256), i % 256; printf "]}\n" }')"
+	rustsentinel() {
+		printf '%s\n' "$big_json"
 	}
 	big_out="$(tui_data panel)"
 	[ "$(printf '%s' "$big_out" | jq '.banned | length')" = 5000 ]

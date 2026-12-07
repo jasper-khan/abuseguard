@@ -65,7 +65,6 @@ pub fn fixed_time(unix: i64) -> OffsetDateTime {
 // HttpReq is one captured request, number 1-based like the Go tests count calls.
 #[derive(Debug, Clone)]
 pub struct HttpReq {
-    pub n: u64,
     pub method: String,
     pub url: String,
     pub headers: Vec<(String, String)>,
@@ -79,20 +78,6 @@ impl HttpReq {
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.clone())
             .unwrap_or_default()
-    }
-    pub fn form(&self, field: &str) -> String {
-        for pair in self.body.split('&') {
-            let (k, v) = match pair.split_once('=') {
-                Some((k, v)) => (k, v),
-                None => continue,
-            };
-            let k = crate::http::form_unescape(k);
-            let v = crate::http::form_unescape(v);
-            if k == field {
-                return v;
-            }
-        }
-        String::new()
     }
 }
 
@@ -199,11 +184,10 @@ where
                 Ok(None) => continue,
                 Err(_) => break,
             };
-            let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+            counter.fetch_add(1, Ordering::SeqCst);
             let mut body = String::new();
             let _ = req.as_reader().read_to_string(&mut body);
             let creq = HttpReq {
-                n,
                 method: req.method().as_str().to_string(),
                 url: req.url().to_string(),
                 headers: req

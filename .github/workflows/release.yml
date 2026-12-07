@@ -132,15 +132,15 @@ jobs:
               --output "dist/caddy-linux-$arch"
           done
 
-      # Gate: the freshly built Caddy must still produce a log the fail2ban
-      # filters match. We deliberately track upstream latest, so this is what
-      # keeps an incompatible Caddy from silently disabling every jail. On
+      # Gate: the freshly built Caddy must still produce a log RustSentinel
+      # scores cleanly. We deliberately track upstream latest, so this is what
+      # keeps an incompatible Caddy from silently disabling web protection. On
       # failure the job stops here, before any upload, so releases/latest keeps
       # the last known-good binary.
-      - name: Install fail2ban-rs (for fail2ban-regex)
-        run: sudo bash ./scripts/install-fail2ban-rs.sh
+      - name: Install RustSentinel
+        run: sudo bash ./scripts/install-rustsentinel.sh
 
-      - name: Verify log <-> filter contract (built Caddy, amd64)
+      - name: Verify log <-> RustSentinel contract (built Caddy, amd64)
         run: |
           set -eu
           chmod +x dist/caddy-linux-amd64

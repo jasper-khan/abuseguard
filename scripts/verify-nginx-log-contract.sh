@@ -1,34 +1,34 @@
 #!/usr/bin/env bash
-# Verify the Nginx -> privacy-trimmed JSON -> fail2ban-filter contract with
-# real binaries.
+# Verify the Nginx -> JSON -> RustSentinel contract with real binaries.
 #
 #   sudo scripts/verify-nginx-log-contract.sh
 #
 # The Caddy verifier drives the real Caddy binary; this is its Nginx peer. It
 # installs the project's real HTTP-level config and managed site into an
 # isolated prefix, starts real Nginx inside a throwaway network namespace, and
-# drives real TLS traffic (HTTP/1.1 and HTTP/2). It then runs the REAL fail2ban
-# filter files over the produced log with fail2ban-regex and executes the real
-# logrotate entry.
+# drives real TLS traffic (HTTP/1.1 and HTTP/2). It then runs `rustsentinel test`
+# over the produced log and executes the real logrotate entry.
 #
 # Covered behaviour:
 #   - generated site config loads with the shared snippet (nginx -t / nginx -T)
 #   - trusted Cloudflare edge source: CF-Connecting-IP becomes client_ip
 #   - untrusted source: the same spoofed header is ignored
 #   - IPv6 trusted source works
-#   - the log never contains URI, query, headers or body, and has no extra field
-#   - h1 and h2 probes still match caddy-abuseguard-probe-h1/h2
+#   - the log keeps query-free uri, status, method, ua and G2 tags while never
+#     containing query strings, arbitrary headers, host or body
+#   - probes score and trigger bans under RustSentinel json_access while clean
+#     traffic (/phpmyadmin, /cgi-bin) is never banned
 #   - rotation recreates the log and Postfix-style reload reopens it
 #
-# Requires root (network namespace), nginx, fail2ban-regex, curl, openssl,
+# Requires root (network namespace), nginx, rustsentinel, curl, openssl,
 # python3 and logrotate. CI runs this on Ubuntu with real packages.
 set -euo pipefail
 
+PATH="$PATH:/usr/local/sbin"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REAL_NGINX="${REAL_NGINX:-$(command -v nginx || true)}"
-FILTER_DIR="$REPO_ROOT/assets/fail2ban/filter.d"
 [ -n "$REAL_NGINX" ] || { echo 'verify-nginx-log-contract: nginx binary not found' >&2; exit 2; }
-for cmd in fail2ban-regex curl openssl python3 logrotate jq ip; do
+for cmd in rustsentinel curl openssl python3 logrotate jq ip; do
 	command -v "$cmd" >/dev/null 2>&1 || { echo "verify-nginx-log-contract: missing $cmd" >&2; exit 2; }
 done
 [ "$(id -u)" = 0 ] || { echo 'verify-nginx-log-contract: run as root (uses a network namespace)' >&2; exit 2; }
@@ -427,8 +427,12 @@ ok 'real Nginx wrote the privacy-trimmed JSON log'
 jq -s -e '
 	length >= 6 and
 	all(.[];
-		(keys == ["bad_host","caddy_abuseguard_probe","caddy_abuseguard_site","client_ip","method_class","proto","site_id","source_kind","status_class","trap","ts"])
+		(keys == ["bad_host","caddy_abuseguard_probe","caddy_abuseguard_site","client_ip","method","method_class","proto","site_id","source_kind","status","status_class","trap","ts","ua","uri"])
 		and (.ts | type == "number" and . > 1000000000)
+		and (.status | type == "number")
+		and (.method | type == "string")
+		and (.uri | type == "string" and (contains("?") | not))
+		and (.ua | type == "string")
 		and (.caddy_abuseguard_site == "protected")
 		and (.caddy_abuseguard_probe == "" or .caddy_abuseguard_probe == "web-probe")
 		and (.source_kind == "direct" or .source_kind == "trusted_proxy")
@@ -436,7 +440,7 @@ jq -s -e '
 		and (.bad_host == "" or .bad_host == "1")
 		and (.method_class == "safe" or .method_class == "write")
 		and (.status_class | IN("2xx","3xx","401","403","404","429","4xx","5xx","other")))
-' "$LOG" >/dev/null || fail 'log schema is not the exact G2 privacy-trimmed field set'
+' "$LOG" >/dev/null || fail 'log schema does not match the AbuseGuard JSON field set'
 grep -q '"client_ip":"203.0.113.77"' "$LOG" \
 	|| fail 'trusted CF-Connecting-IP was not used as client_ip'
 grep -q '"client_ip":"203.0.113.88"' "$LOG" \
@@ -446,7 +450,7 @@ grep -q '"client_ip":"198.18.0.2"' "$LOG" \
 if grep -q '203.0.113.66' "$LOG"; then
 	fail 'untrusted CF-Connecting-IP spoof reached the log'
 fi
-for secret in QUERYSECRET HEADERSECRET PRIVATESECRET BODYSECRET '/.env' '/cgi-bin/app.cgi' 'example.test'; do
+for secret in QUERYSECRET HEADERSECRET PRIVATESECRET BODYSECRET 'example.test'; do
 	if grep -q -- "$secret" "$LOG"; then fail "privacy leak in access log: $secret"; fi
 done
 probes="$(jq -s '[.[] | select(.caddy_abuseguard_probe == "web-probe")] | length' "$LOG")"
@@ -472,48 +476,51 @@ jq -s -e '
 ' "$LOG" >/dev/null || fail 'G2 source_kind/site_id/bad_host/method_class/candidate-trap assertions failed'
 ok 'trusted/untrusted source_kind, IPv6 trust, non-probe /phpmyadmin & /cgi-bin, bad_host, and privacy fields hold'
 
-# --- real fail2ban filters against the real log ----------------------------
-extract_match_count() {
-	local out="$1" n
-	n="$(printf '%s\n' "$out" | sed -n 's/^Success, the total number of match is \([0-9][0-9]*\).*/\1/p' | head -1)"
-	[ -n "$n" ] || n="$(printf '%s\n' "$out" | awk '$1=="Lines:" {for (i=2;i<NF;i++) if ($i=="matched,") {print $(i-1); exit}}')"
-	[[ "$n" =~ ^[0-9]+$ ]] || return 1
-	printf '%s' "$n"
-}
+# --- real RustSentinel json_access scoring against the real log -------------
+cat > "$TMP/rs.toml" <<EOF
+ignore_ips = ["127.0.0.0/8", "::1"]
 
-run_filter_count() {
-	local filter_path="$1" label="$2" out n
-	out="$(fail2ban-regex --datepattern '"ts":{EPOCH}' "$LOG" "$filter_path" 2>&1)" \
-		|| fail "fail2ban-regex failed for $label"
-	if ! n="$(extract_match_count "$out")"; then
-		printf '%s\n' "$out" | tail -25 >&2
-		fail "could not parse match count for $label"
-	fi
-	printf '%s' "$n"
-}
+[jail.web]
+enabled = true
+preset = "json_access"
+log = "$LOG"
+mode = "enforce"
+scope = "all"
+address = "remote_ip"
+window = "10m"
+threshold = 20
+ban_time = "10m"
+path_weight = { "/vendor/phpunit" = 20 }
 
-check_filter_exact() {
-	local name="$1" expected="$2" n
-	n="$(run_filter_count "$FILTER_DIR/$name" "$name")"
-	if [ "$n" -ne "$expected" ]; then
-		fail "$name matched $n line(s), expected exactly $expected"
-	fi
-	ok "$name matched exactly $n line(s)"
-}
+[jail.web.fields]
+remote_ip = "client_ip"
+status = "status"
+uri = "uri"
+method = "method"
+ua = "ua"
+time = "ts"
+EOF
 
-check_filter_exact caddy-abuseguard-any.conf 0
-cat > "$TMP/legacy-any.conf" <<'FILTER'
-[Definition]
-failregex = ^(?=.*"caddy_abuseguard_site":"protected")(?=.*"client_ip":"<ADDR>").*$
-ignoreregex =
-FILTER
-legacy_n="$(run_filter_count "$TMP/legacy-any.conf" "legacy caddy-abuseguard-any")"
-if [ "$legacy_n" -lt 15 ]; then
-	fail "legacy broad filter matched only $legacy_n line(s) (expected >= 15), so exact-0 check is not discriminating"
+rs_out="$(rustsentinel test -c "$TMP/rs.toml" --jail web "$LOG" 2>&1)" \
+	|| { printf '%s\n' "$rs_out" >&2; fail "rustsentinel test failed"; }
+printf '%s\n' "$rs_out" | grep -Fq "0 without the preset's shape" \
+	|| { printf '%s\n' "$rs_out" >&2; fail "Nginx log contained lines that failed json_access parsing"; }
+if printf '%s\n' "$rs_out" | grep -Fq "carry no time stamp"; then
+	printf '%s\n' "$rs_out" >&2
+	fail "Nginx ts field was not parsed by json_access"
 fi
-ok "legacy broad filter would have matched $legacy_n line(s) (correctly rejected by exact-0 contract)"
-check_filter_exact caddy-abuseguard-probe-h1.conf 3
-check_filter_exact caddy-abuseguard-probe-h2.conf 1
+would_ban="$(printf '%s\n' "$rs_out" | awk '/^would ban / { p=1; next } p { print }')"
+for bad_ip in 203.0.113.77 203.0.113.88 203.0.113.91; do
+	printf '%s\n' "$would_ban" | grep -Fq "$bad_ip" \
+		|| { printf '%s\n' "$rs_out" >&2; fail "rustsentinel did not ban probe source $bad_ip"; }
+done
+for clean_ip in 203.0.113.92 203.0.113.93 198.18.0.2 203.0.113.79; do
+	if printf '%s\n' "$would_ban" | grep -Fq "$clean_ip"; then
+		printf '%s\n' "$rs_out" >&2
+		fail "rustsentinel unexpectedly banned clean source $clean_ip"
+	fi
+done
+ok 'RustSentinel json_access parsed 100% of Nginx lines, banned /.env + /.ENV, ignored clean /phpmyadmin + /cgi-bin'
 
 # --- opt-in local-terminating trap snippet verification --------------------
 # Enable abuseguard-traps.conf on the managed site, reload Nginx, and prove
@@ -575,5 +582,5 @@ done
 grep -q '"client_ip":"203.0.113.77"' "$LOG" || fail 'post-rotation request was not logged'
 ok 'logrotate entry rotated the real log and Nginx reopened it'
 
-ok "Nginx -> JSON -> fail2ban contract holds"
+ok "Nginx -> JSON -> RustSentinel contract holds"
 printf '\033[1;33m[nginx-contract]\033[0m note: certificate issuance/renewal is fixture-based here; live Cloudflare DNS-01 is not exercised.\n'

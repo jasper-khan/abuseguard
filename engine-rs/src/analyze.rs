@@ -9,7 +9,7 @@
 use crate::allow::{canon_ip, load_allowlist, Allowlist};
 use crate::config::{load_config, load_config_at, AnalyzerCfg, Config};
 use crate::filelock::acquire_file_lock;
-use crate::queue::is_reportable_ip;
+use crate::util::is_reportable_ip;
 use crate::util::{io_err, logf, mkdir_mode, open_append_mode, save_json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};

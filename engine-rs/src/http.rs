@@ -18,49 +18,6 @@ pub fn query_escape(s: &str) -> String {
     out
 }
 
-// encode_form mirrors url.Values.Encode: keys sorted alphabetically.
-pub fn encode_form(pairs: &[(String, String)]) -> String {
-    let mut sorted: Vec<&(String, String)> = pairs.iter().collect();
-    sorted.sort_by(|a, b| a.0.cmp(&b.0));
-    sorted
-        .iter()
-        .map(|(k, v)| format!("{}={}", query_escape(k), query_escape(v)))
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
-// form_unescape reverses query_escape ("+" -> space, %XX -> byte). Test twin
-// of Go's r.Form.Get; the engine itself never reads form data.
-#[cfg(test)]
-pub fn form_unescape(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < b.len() => {
-                let hex = |c: u8| (c as char).to_digit(16);
-                if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                    out.push((h * 16 + l) as u8);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            c => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).to_string()
-}
-
 // agent builds the shared agent: rustls + overall timeout, redirects off
 // (both helpers follow redirects by hand for exact header policy parity).
 fn agent(timeout: Duration) -> ureq::Agent {
@@ -137,54 +94,6 @@ fn http_get_with_limit(url: &str, token: &str, max_body_bytes: u64) -> Result<Ve
     }
 }
 
-// send_report mirrors report.go sendReport: form POST with Key header.
-// shortcut: no redirect follow — the AbuseIPDB report endpoint in
-// production does not redirect; a 3xx lands in the requeue branch and is
-// retried by the next timer run.
-pub fn send_report(
-    report_url: &str,
-    key: &str,
-    ip: &str,
-    cats: &str,
-    comment: &str,
-    ts: &str,
-) -> Result<u16, String> {
-    let a = agent(Duration::from_secs(30));
-    let mut form: Vec<(String, String)> = vec![
-        ("ip".into(), ip.to_string()),
-        ("categories".into(), cats.to_string()),
-        ("comment".into(), comment.to_string()),
-    ];
-    if !ts.is_empty() {
-        form.push(("timestamp".into(), ts.to_string()));
-    }
-    let body = encode_form(&form);
-    let resp = a
-        .post(report_url)
-        .set("Key", key)
-        .set("Accept", "application/json")
-        .set("Content-Type", "application/x-www-form-urlencoded")
-        .send_string(&body);
-    match resp {
-        Ok(r) => {
-            let status = r.status();
-            drain_1mib(r);
-            Ok(status)
-        }
-        Err(ureq::Error::Status(code, r)) => {
-            // transport-level "errors" for 4xx/5xx carry the status we need.
-            drain_1mib(r);
-            Ok(code)
-        }
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-fn drain_1mib(r: ureq::Response) {
-    let mut sink = Vec::new();
-    let _ = r.into_reader().take(1 << 20).read_to_end(&mut sink);
-}
-
 pub fn url_startswith_https(url: &str) -> bool {
     url.starts_with("https://")
 }
@@ -249,23 +158,6 @@ mod tests {
     }
 
     #[test]
-    fn encode_form_sorts_keys_like_go() {
-        let form = encode_form(&[
-            ("ip".into(), "192.0.2.1".into()),
-            ("categories".into(), "21".into()),
-            ("comment".into(), "hello world".into()),
-        ]);
-        assert_eq!(form, "categories=21&comment=hello+world&ip=192.0.2.1");
-    }
-
-    #[test]
-    fn roundtrip_form_escape() {
-        let esc = encode_form(&[("comment".into(), "a+b% c,d:e".into())]);
-        let value = esc.strip_prefix("comment=").unwrap();
-        assert_eq!(form_unescape(value), "a+b% c,d:e");
-    }
-
-    #[test]
     fn http_get_follows_absolute_redirect_and_returns_body() {
         let target = start_server(|_| HttpResp::body("ok"));
         let target_url = target.url.clone();
@@ -306,40 +198,5 @@ mod tests {
         let oversized = start_server(|_| HttpResp::body("123456789"));
         let err = http_get_with_limit(&oversized.url, "", 8).unwrap_err();
         assert!(err.contains("exceeds"), "err={}", err);
-    }
-
-    #[test]
-    fn send_report_posts_form_with_key_header() {
-        let srv = start_server(|_| HttpResp::ok());
-        let status = send_report(
-            &srv.url,
-            "test-key",
-            "192.0.2.1",
-            "21",
-            "Repeated probing of common sensitive web application paths: 5 requests within 10 minutes over HTTP/1.1.",
-            "2026-01-01T00:00:00Z",
-        )
-        .unwrap();
-        assert_eq!(status, 200);
-        let reqs = srv.requests();
-        assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0].header("Key"), "test-key");
-        assert_eq!(
-            reqs[0].header("Content-Type"),
-            "application/x-www-form-urlencoded"
-        );
-        assert_eq!(reqs[0].form("ip"), "192.0.2.1");
-        assert_eq!(reqs[0].form("categories"), "21");
-        assert_eq!(reqs[0].form("timestamp"), "2026-01-01T00:00:00Z");
-        assert!(reqs[0]
-            .form("comment")
-            .starts_with("Repeated probing of common sensitive web application paths"));
-    }
-
-    #[test]
-    fn send_report_surfaces_error_status() {
-        let srv = start_server(|_| HttpResp::status(429));
-        let status = send_report(&srv.url, "k", "192.0.2.1", "18,22", "c", "").unwrap();
-        assert_eq!(status, 429);
     }
 }

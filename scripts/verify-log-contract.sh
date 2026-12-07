@@ -1,36 +1,32 @@
 #!/usr/bin/env bash
-# Verify the Caddy-log <-> fail2ban-filter contract.
+# Verify the Caddy-log <-> RustSentinel json_access contract.
 #
 #   scripts/verify-log-contract.sh /path/to/caddy
 #
-# AbuseGuard's whole detection chain rests on an unwritten contract: the
-# (abuseguard) Caddy snippet must emit an access-log line whose fields still
-# match what the fail2ban filters grep for (`client_ip`, `proto`, and our
-# appended caddy_abuseguard_* tags). Nothing in Caddy guarantees those names
-# across versions, and CI rebuilds Caddy against upstream latest -- so if the
-# schema ever changes, every jail would silently stop banning while the service
-# still looks healthy.
+# AbuseGuard's web detection rests on an explicit contract: the (abuseguard)
+# Caddy snippet must emit an access-log JSON line whose fields still match what
+# RustSentinel's json_access web jail reads (`request.client_ip`, `request.method`,
+# `status`, query-free `uri`, `ua`, `ts`) while omitting secrets/headers/query
+# strings and keeping G2 shadow analyzer tags intact.
 #
-# This script closes that gap: it drives real traffic through the real snippet
-# with the given Caddy binary, then runs the REAL filter files against the
-# produced log with fail2ban-regex. A mismatch fails loudly, which lets the
-# release job abort BEFORE publishing (keeping the last known-good binary).
+# This script drives real traffic through the real snippet with the given Caddy
+# binary, then runs `rustsentinel test --jail web` against the produced log. A
+# mismatch fails loudly, which lets the release job abort BEFORE publishing.
 #
-# Requires: the given caddy binary, fail2ban-regex, curl. Run from the repo root.
+# Requires: the given caddy binary, rustsentinel, curl, python3. Run from repo root.
 set -euo pipefail
 
+PATH="$PATH:/usr/local/sbin"
 CADDY="${1:?usage: verify-log-contract.sh /path/to/caddy}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SNIPPET="$REPO_ROOT/assets/caddy/abuseguard.caddy"
-FILTER_DIR="$REPO_ROOT/assets/fail2ban/filter.d"
 LOG=/var/log/caddy/abuseguard-access.json      # hardcoded in the snippet
 PORT=8080
-DATEPATTERN='"ts":{EPOCH}'
 
 ok()   { printf '\033[1;32m[contract]\033[0m %s\n' "$*"; }
 fail() { printf '\033[1;31m[contract]\033[0m %s\n' "$*" >&2; exit 1; }
 
-command -v fail2ban-regex >/dev/null || fail "fail2ban-regex not found (run: sudo bash ./scripts/install-fail2ban-rs.sh)"
+command -v rustsentinel >/dev/null || fail "rustsentinel not found (run: sudo bash ./scripts/install-rustsentinel.sh)"
 [ -f "$SNIPPET" ] || fail "snippet not found: $SNIPPET"
 [ -x "$CADDY" ]   || fail "caddy binary not executable: $CADDY"
 
@@ -40,7 +36,7 @@ cleanup() {
 	wait "${CADDY_PID:-}" 2>/dev/null || true
 	[ -n "${UPSTREAM_PID:-}" ] && kill "$UPSTREAM_PID" 2>/dev/null || true
 	wait "${UPSTREAM_PID:-}" 2>/dev/null || true
-	rm -f "$TMP/Caddyfile" "$TMP/caddy.out" "$TMP/legacy-any.conf" "$TMP/upstream.py" "$TMP/upstream.jsonl"
+	rm -f "$TMP/Caddyfile" "$TMP/caddy.out" "$TMP/rs.toml" "$TMP/upstream.py" "$TMP/upstream.jsonl"
 	rmdir "$TMP" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -130,16 +126,26 @@ curl -fsS --max-time 5 --interface 127.0.0.1 "http://127.0.0.1:$PORT/?token=QUER
 	-H 'Authorization: Bearer HEADERSECRET' >/dev/null || fail "caddy did not serve direct GET (see $TMP/caddy.out)"
 curl -fsS --max-time 5 --interface 127.0.0.1 -X POST --data 'BODYSECRET=1' \
 	"http://127.0.0.1:$PORT/submit" >/dev/null || fail "caddy did not serve direct POST"
-# 2) trusted loopback proxy (127.0.0.2) forwarding a visitor IP -> source_kind=trusted_proxy
+# 2) trusted loopback proxy (127.0.0.2) forwarding non-loopback visitor IPs:
+#    - 203.0.113.55: benign GET / (must never score)
+#    - 203.0.113.56: /.env probe (must score and trigger web ban)
+#    - 203.0.113.57: scanner User-Agent (must score and trigger web ban)
+#    - 203.0.113.58: legitimate 200 /phpmyadmin* + /cgi-bin (must never score)
 curl -fsS --max-time 5 --interface 127.0.0.2 -H 'X-Forwarded-For: 203.0.113.55' \
 	"http://127.0.0.1:$PORT/" >/dev/null || fail "caddy did not serve trusted loopback proxy request"
+curl -fsS --max-time 5 --interface 127.0.0.2 -H 'X-Forwarded-For: 203.0.113.56' \
+	"http://127.0.0.1:$PORT/.env?secret=QUERYSECRET" >/dev/null || fail "caddy did not serve trusted proxy /.env"
+curl -fsS --max-time 5 --interface 127.0.0.2 -H 'X-Forwarded-For: 203.0.113.57' \
+	-A 'nuclei/3.0' "http://127.0.0.1:$PORT/" >/dev/null || fail "caddy did not serve trusted proxy scanner UA"
 # 3) legitimate /phpmyadmin and /cgi-bin paths keep returning upstream 200 (not 404, not probe/trap)
 for pma_path in /phpmyadmin /phpmyadmin/index.php /phpmyadmin/js/app.js \
 	/phpmyadmin/themes/pmahomme/css/theme.css /phpmyadmin/favicon.ico; do
-	curl -fsS --max-time 5 --interface 127.0.0.1 "http://127.0.0.1:$PORT$pma_path" >/dev/null \
+	curl -fsS --max-time 5 --interface 127.0.0.2 -H 'X-Forwarded-For: 203.0.113.58' \
+		"http://127.0.0.1:$PORT$pma_path" >/dev/null \
 		|| fail "legitimate phpMyAdmin h1 request failed: $pma_path"
 done
-cgi_code="$(curl -sS --max-time 5 --interface 127.0.0.1 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/cgi-bin/app.cgi")"
+cgi_code="$(curl -sS --max-time 5 --interface 127.0.0.2 -H 'X-Forwarded-For: 203.0.113.58' \
+	-o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/cgi-bin/app.cgi")"
 [ "$cgi_code" = 200 ] || fail "existing passthrough site /cgi-bin/app.cgi returned HTTP $cgi_code instead of upstream 200"
 grep -q '"/cgi-bin/app.cgi"' "$TMP/upstream.jsonl" || fail "passthrough /cgi-bin/app.cgi did not reach upstream"
 # 4) passthrough /.env on h1 and h2 -> still reaches upstream, tagged web-probe + trap=candidate (not confirmed_trap)
@@ -174,26 +180,30 @@ CADDY_PID=""
 
 [ -s "$LOG" ] || fail "no access log was written to $LOG -- the snippet's log directive changed?"
 
-# Assert G2 privacy-trimmed fields, source_kind accuracy, and zero secret leaks.
-python3 - "$LOG" "$H2" <<'PY' || fail "Caddy G2 log schema/privacy verification failed"
+# Assert log fields, query/secret omission, source_kind accuracy, and G2 tags.
+python3 - "$LOG" "$H2" <<'PY' || fail "Caddy log schema/privacy verification failed"
 import json, sys
 log_path, h2 = sys.argv[1], int(sys.argv[2])
 raw = open(log_path, encoding="utf-8").read()
-for secret in ("QUERYSECRET", "HEADERSECRET", "BODYSECRET", "/.env", "/cgi-bin/app.cgi"):
+for secret in ("QUERYSECRET", "HEADERSECRET", "BODYSECRET"):
     assert secret not in raw, f"privacy leak in Caddy log: {secret}"
 rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
-assert len(rows) >= 10, f"too few rows: {len(rows)}"
+assert len(rows) >= 12, f"too few rows: {len(rows)}"
 for r in rows:
     req = r.get("request", {})
-    assert "client_ip" in req and "proto" in req, f"missing request fields: {r}"
-    for forbidden in ("headers", "tls", "host", "remote_ip", "remote_port", "method", "uri"):
+    assert "client_ip" in req and "proto" in req and "method" in req, f"missing request fields: {r}"
+    for forbidden in ("headers", "tls", "host", "remote_ip", "remote_port", "uri"):
         assert forbidden not in req, f"forbidden request field {forbidden} present"
     assert "resp_headers" not in r and "user_id" not in r, "forbidden top-level field present"
+    assert isinstance(r.get("uri"), str) and "?" not in r["uri"], f"bad uri: {r}"
+    assert isinstance(r.get("ua"), str), f"missing ua string: {r}"
     assert r.get("caddy_abuseguard_site") == "protected"
     assert isinstance(r.get("status"), int)
     assert r.get("source_kind") in ("direct", "trusted_proxy"), f"bad source_kind: {r}"
     assert r.get("method_class") in ("safe", "write"), f"bad method_class: {r}"
 assert any(r["request"]["client_ip"] == "203.0.113.55" and r["source_kind"] == "trusted_proxy" for r in rows), "trusted loopback proxy row missing"
+assert any(r["request"]["client_ip"] == "203.0.113.56" and r["uri"] == "/.env" for r in rows), "trusted proxy /.env row missing"
+assert any(r["request"]["client_ip"] == "203.0.113.57" and "nuclei" in r["ua"].lower() for r in rows), "scanner UA row missing"
 assert any(r["request"]["client_ip"] == "127.0.0.1" and r["source_kind"] == "direct" and r["method_class"] == "write" for r in rows), "direct write row missing"
 assert any(r.get("site_id") == "s_11111111" and r.get("trap") == "candidate" and r["status"] == 200 for r in rows), "passthrough candidate trap row missing"
 assert not any(r.get("site_id") == "s_11111111" and r.get("trap") == "confirmed_trap" for r in rows), "passthrough site must never emit confirmed_trap"
@@ -202,58 +212,49 @@ assert len(confirmed) == 1 and confirmed[0]["status"] == 404, f"expected 1 confi
 PY
 ok "log fields, source_kind (direct vs trusted loopback), local trap 404, CGI passthrough, and privacy checks hold"
 
-# now the authoritative check: the REAL filters against the REAL log.
-# Parse the full integer (never a greedy sed suffix) and fail if unparseable.
-extract_match_count() {
-	local out="$1" n
-	n="$(printf '%s\n' "$out" | sed -n 's/^Success, the total number of match is \([0-9][0-9]*\).*/\1/p' | head -1)"
-	[ -n "$n" ] || n="$(printf '%s\n' "$out" | awk '$1=="Lines:" {for (i=2;i<NF;i++) if ($i=="matched,") {print $(i-1); exit}}')"
-	[[ "$n" =~ ^[0-9]+$ ]] || return 1
-	printf '%s' "$n"
-}
+# Now the authoritative check: RustSentinel's real json_access web jail over the real log.
+cat > "$TMP/rs.toml" <<EOF
+ignore_ips = ["127.0.0.0/8", "::1"]
 
-run_filter_count() {
-	local filter_path="$1" label="$2" out n
-	out="$(fail2ban-regex --datepattern "$DATEPATTERN" "$LOG" "$filter_path" 2>&1)" \
-		|| fail "fail2ban-regex failed for $label"
-	if ! n="$(extract_match_count "$out")"; then
-		printf '%s\n' "$out" | tail -25 >&2
-		fail "could not parse match count for $label"
-	fi
-	printf '%s' "$n"
-}
+[jail.web]
+enabled = true
+preset = "json_access"
+log = "$LOG"
+mode = "enforce"
+scope = "all"
+address = "remote_ip"
+window = "10m"
+threshold = 20
+ban_time = "10m"
+path_weight = { "/vendor/phpunit" = 20 }
 
-check_filter_exact() {
-	local name="$1" expected="$2" n
-	n="$(run_filter_count "$FILTER_DIR/$name" "$name")"
-	if [ "$n" -ne "$expected" ]; then
-		fail "$name matched $n line(s), expected exactly $expected -- the log format and this filter no longer agree"
-	fi
-	ok "$name matched exactly $n line(s)"
-}
+[jail.web.fields]
+remote_ip = "request.client_ip"
+status = "status"
+uri = "uri"
+method = "request.method"
+ua = "ua"
+time = "ts"
+EOF
 
-# caddy-rate-local is manual-ban-only: its filter must match exactly 0 log
-# lines, and the legacy broad filter must fail this check on the same log.
-check_filter_exact caddy-abuseguard-any.conf 0
-cat > "$TMP/legacy-any.conf" <<'FILTER'
-[Definition]
-failregex = ^(?=.*"caddy_abuseguard_site":"protected")(?=.*"client_ip":"<ADDR>").*$
-ignoreregex =
-FILTER
-legacy_n="$(run_filter_count "$TMP/legacy-any.conf" "legacy caddy-abuseguard-any")"
-if [ "$legacy_n" -lt 7 ]; then
-	fail "legacy broad filter matched only $legacy_n line(s) (expected >= 7), so exact-0 check is not discriminating"
+rs_out="$(rustsentinel test -c "$TMP/rs.toml" --jail web "$LOG" 2>&1)" \
+	|| { printf '%s\n' "$rs_out" >&2; fail "rustsentinel test failed"; }
+printf '%s\n' "$rs_out" | grep -Fq "0 without the preset's shape" \
+	|| { printf '%s\n' "$rs_out" >&2; fail "Caddy log contained lines that failed json_access parsing"; }
+if printf '%s\n' "$rs_out" | grep -Fq "carry no time stamp"; then
+	printf '%s\n' "$rs_out" >&2
+	fail "Caddy ts field was not parsed by json_access"
 fi
-ok "legacy broad filter would have matched $legacy_n line(s) (correctly rejected by exact-0 contract)"
-
-# Exactly 2 h1 /.env probes (Site 1 passthrough + Site 2 local trap) and 1 h2
-# /.env probe: proves 10 legitimate 200 /phpmyadmin* and 2 /cgi-bin requests are
-# NOT tagged as probes.
-check_filter_exact caddy-abuseguard-probe-h1.conf 2
-if [ "$H2" = 1 ]; then
-	check_filter_exact caddy-abuseguard-probe-h2.conf 1
-else
-	printf '\033[1;33m[contract]\033[0m %s\n' "h2c request unavailable; skipped probe-h2 (same structure as probe-h1, only the proto literal differs)"
-fi
-
-ok "log <-> filter contract holds for $("$CADDY" version | head -1)"
+would_ban="$(printf '%s\n' "$rs_out" | awk '/^would ban / { p=1; next } p { print }')"
+for bad_ip in 203.0.113.56 203.0.113.57; do
+	printf '%s\n' "$would_ban" | grep -Fq "$bad_ip" \
+		|| { printf '%s\n' "$rs_out" >&2; fail "rustsentinel did not ban expected attacker $bad_ip"; }
+done
+for clean_ip in 203.0.113.55 203.0.113.58 127.0.0.1; do
+	if printf '%s\n' "$would_ban" | grep -Fq "$clean_ip"; then
+		printf '%s\n' "$rs_out" >&2
+		fail "rustsentinel unexpectedly banned clean/loopback address $clean_ip"
+	fi
+done
+ok "RustSentinel json_access parsed 100% of Caddy lines, banned /.env + nuclei UA, ignored clean /phpmyadmin + /cgi-bin"
+ok "log <-> RustSentinel contract holds for $("$CADDY" version | head -1)"

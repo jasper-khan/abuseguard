@@ -134,14 +134,10 @@ fn render_home(frame: &mut Frame, x: u16, y: u16, w: usize, h: u16, app: &App) {
         .local_entries
         .map(|n| format!("{} 条", format_thousands(n)))
         .unwrap_or_else(|| "未知".to_string());
-    let rep_short = match (
-        app.snapshot.reporting_enabled,
-        app.snapshot.report_key_present,
-    ) {
-        (Some(true), Some(true)) => "上报开",
-        (Some(true), Some(false)) => "缺 Key",
-        (Some(false), _) => "上报关",
-        _ => "未知",
+    let intel_short = match app.snapshot.intel_table_present {
+        Some(true) => "内核生效",
+        Some(false) => "未应用",
+        None => "未知",
     };
     let sync_next = app.compact_next_timer(app.snapshot.timers.sync.next.as_deref());
 
@@ -166,7 +162,7 @@ fn render_home(frame: &mut Frame, x: u16, y: u16, w: usize, h: u16, app: &App) {
         Some(_) => (format!("{} 未运行", app.backend_label()), RowTone::Err),
         None => (format!("{} 未知", app.backend_label()), RowTone::Warn),
     };
-    let (f2b_val, f2b_tone) = match app.snapshot.services.fail2ban {
+    let (rs_val, rs_tone) = match app.snapshot.services.sentinel {
         Some("active") => ("运行中", RowTone::Ok),
         Some(_) => ("未运行", RowTone::Err),
         None => ("未知", RowTone::Warn),
@@ -186,15 +182,6 @@ fn render_home(frame: &mut Frame, x: u16, y: u16, w: usize, h: u16, app: &App) {
     } else {
         (format!("nftables 未就绪 · {}", in_lbl), RowTone::Warn)
     };
-    let (rep_val, rep_tone) = match (
-        app.snapshot.reporting_enabled,
-        app.snapshot.report_key_present,
-    ) {
-        (Some(true), Some(true)) => ("已开启", RowTone::Ok),
-        (Some(true), Some(false)) => ("缺 API Key", RowTone::Warn),
-        (Some(false), _) => ("已关闭", RowTone::Muted),
-        _ => ("未知", RowTone::Warn),
-    };
     let banned_total = app
         .snapshot
         .banned_total
@@ -205,14 +192,6 @@ fn render_home(frame: &mut Frame, x: u16, y: u16, w: usize, h: u16, app: &App) {
         jn(name)
             .map(format_thousands)
             .unwrap_or_else(|| "-".to_string())
-    };
-    let web_bans = match (
-        jn("caddy-rate-local"),
-        jn("caddy-probe-h1"),
-        jn("caddy-probe-h2"),
-    ) {
-        (Some(a), Some(b), Some(c)) => format_thousands(a + b + c),
-        _ => "-".to_string(),
     };
     let intel_detail = match (
         app.snapshot.intel.local_entries,
@@ -237,7 +216,7 @@ fn render_home(frame: &mut Frame, x: u16, y: u16, w: usize, h: u16, app: &App) {
         Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
     )));
     let os_arch = format!("{} · {}", os_str, arch_str);
-    let f2b_full = format!("Fail2Ban {}", f2b_val);
+    let rs_full = format!("RustSentinel {}", rs_val);
     let ssh_line = format!(
         "端口 {} · {} · 公钥 {} 把",
         ssh_ports,
@@ -245,14 +224,13 @@ fn render_home(frame: &mut Frame, x: u16, y: u16, w: usize, h: u16, app: &App) {
         app.panel.ssh.keys.len()
     );
     let ban_full = format!(
-        "{} (sshd {} · rate {} · h1 {} · h2 {})",
+        "{} (sshd {} · web {} · manual {})",
         banned_total,
         j("sshd"),
-        j("caddy-rate-local"),
-        j("caddy-probe-h1"),
-        j("caddy-probe-h2"),
+        j("web"),
+        j("manual"),
     );
-    let ban_compact = format!("{} (sshd {} · web {})", banned_total, j("sshd"), web_bans);
+    let ban_compact = format!("{} (sshd {} · web {})", banned_total, j("sshd"), j("web"));
     let ban_val = if ban_full.width() <= w.saturating_sub(11) {
         ban_full.as_str()
     } else {
@@ -264,14 +242,10 @@ fn render_home(frame: &mut Frame, x: u16, y: u16, w: usize, h: u16, app: &App) {
     lines.push(status_row(
         w,
         "服务",
-        &[(&proxy_val, proxy_tone), (&f2b_full, f2b_tone)],
+        &[(&proxy_val, proxy_tone), (&rs_full, rs_tone)],
     ));
     lines.push(status_row(w, "防火墙", &[(&fw_val, fw_tone)]));
-    lines.push(status_row(
-        w,
-        "情报",
-        &[(&intel_detail.0, intel_detail.1), (rep_val, rep_tone)],
-    ));
+    lines.push(status_row(w, "情报", &[(&intel_detail.0, intel_detail.1)]));
     lines.push(status_row(w, "SSH", &[(&ssh_line, ssh_tone)]));
     lines.push(status_row(w, "封禁", &[(ban_val, RowTone::Normal)]));
 
@@ -319,8 +293,8 @@ fn render_home(frame: &mut Frame, x: u16, y: u16, w: usize, h: u16, app: &App) {
         (
             4,
             "5.",
-            "威胁情报与上报",
-            format!("{} · {}", intel_cnt, rep_short),
+            "威胁情报",
+            format!("{} · {}", intel_cnt, intel_short),
             OK,
         ),
         (
@@ -535,7 +509,7 @@ fn render_subpage(frame: &mut Frame, x: u16, y: u16, w: usize, h: u16, app: &App
         Tab::Firewall => "2. 防火墙与端口",
         Tab::Blocklist => "3. 封禁 IP 与白名单",
         Tab::Ssh => "4. SSH 与登录安全",
-        Tab::Intel => "5. 威胁情报与上报",
+        Tab::Intel => "5. 威胁情报",
         Tab::System => "6. 日志与系统维护",
         Tab::Overview => "概览",
     };
@@ -1285,23 +1259,18 @@ mod tests {
             kernel: "6.1.0-56-cloud-amd64".to_string(),
         };
         let mut jails = BTreeMap::new();
-        jails.insert("caddy-rate-local", Some(158));
-        jails.insert("caddy-probe-h1", Some(12));
-        jails.insert("caddy-probe-h2", Some(7));
+        jails.insert("manual", Some(158));
+        jails.insert("web", Some(19));
         jails.insert("sshd", Some(1230));
         app.snapshot = Snapshot {
-            schema_version: 1,
+            schema_version: 2,
             version: "1.0.4",
             backend: Some(if nginx { "nginx" } else { "caddy" }),
             services: Services {
                 proxy: Some("active"),
-                fail2ban: Some("active"),
+                sentinel: Some("active"),
             },
             timers: Timers {
-                report: Unit {
-                    state: Some("active"),
-                    next: Some("Fri 2026-11-27 10:00:00 UTC".to_string()),
-                },
                 sync: Unit {
                     state: Some("active"),
                     next: Some("Fri 2026-11-27 18:00:00 UTC".to_string()),
@@ -1319,8 +1288,6 @@ mod tests {
             intel_table_present: Some(true),
             jails,
             banned_total: Some(1407),
-            reporting_enabled: Some(true),
-            report_key_present: Some(true),
             intel: Intel {
                 local_entries: Some(134320),
                 synced_age_hours: Some(5),
@@ -1394,7 +1361,7 @@ mod tests {
                     ip: "198.51.100.10".to_string(),
                 },
                 BannedItem {
-                    jail: "caddy-probe-h1".to_string(),
+                    jail: "web".to_string(),
                     ip: "198.51.100.25".to_string(),
                 },
             ],
@@ -1413,14 +1380,12 @@ mod tests {
                 }],
             },
             repo: "jasper-khan/abuseguard".to_string(),
-            reporting_on: true,
-            report_key_set: true,
         };
         app.logs = LogsData {
             proxy: vec!["Nov 26 20:20:01 caddy[101]: served request".to_string()],
             certbot: vec!["Nov 26 20:10:00 certbot[201]: no renewals due".to_string()],
-            fail2ban: vec![
-                "2026-11-26 20:21:00 fail2ban.actions [sshd] Ban 198.51.100.10".to_string(),
+            sentinel: vec![
+                "2026-11-26T20:21:00.000Z rustsentinel[101] info event=ban jail=sshd ip=198.51.100.10".to_string(),
             ],
         };
         app.logs_loaded = true;

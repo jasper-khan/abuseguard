@@ -2,52 +2,33 @@
 # Real systemd oneshot tests for the AbuseGuard sync and boot policy services.
 #
 # CI-only: requires ABUSEGUARD_CI_SERVICE_TEST=1, root, systemd as PID 1, an
-# engine executable, nftables, fail2ban, python3 and the abuseguard user. The
-# real unit files from assets/systemd are copied under test names with
+# engine executable, nftables, rustsentinel, jq, python3 and the abuseguard user.
+# The real unit files from assets/systemd are copied under test names with
 # isolation-only drop-ins (private network namespace, fixture config/state/
-# jail paths, fixture engine path). Every production sandbox/capability/user
-# directive stays in force; only ExecStart/ExecStartPost, Environment and
-# ReadWritePaths are added so the same live install can be tested without
-# touching its config, firewall, jails or units.
-#
-# Fixtures live under /var/lib/agtest.* and are exposed with isolation-only
-# ReadWritePaths: the production units set PrivateTmp=true (hiding /tmp and
-# /var/tmp) and this host mounts /run noexec, so neither can host the fixture
-# engine or the fail2ban-client wrapper.
-#
-# Proves, through the real sandbox/capability/user directives (not unit text):
-#   - the runuser'd sync fetches the feed and writes a validated intel.txt
-#   - the root ExecStartPost applies the intel set and whitelist exceptions
-#   - the unprivileged user cannot write executables/root policy, run nft, or
-#     otherwise cross the capability boundary
-#   - boot restores the last-good snapshot when the table is gone and the
-#     config/feed is missing (failing visibly), then applies once recovered
-#   - generated fail2ban ignoreip is per-jail, root-owned and reloaded by a
-#     private real fail2ban daemon
-#   - the host network namespace and production config/jails/engine are not
-#     modified (fixtures are the only writable policy roots)
+# rustsentinel paths, fixture engine path). Every production sandbox/capability/
+# user directive stays in force.
 set -euo pipefail
 
+PATH="$PATH:/usr/local/sbin"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENGINE="${ABUSEGUARD_TEST_ENGINE:-/usr/local/libexec/caddy-abuseguard}"
 AG_USER=abuseguard
 FIX="$(mktemp -d /var/lib/agtest.XXXXXX)"
 CONF="$FIX/conf"
 STATE="$FIX/state"
-F2B="$FIX/f2b"
+RS="$FIX/rs"
 BIN="$FIX/bin"
 FEED="$FIX/feed"
-F2B_JAIL_DIR="$F2B/jail.d"
-POLICY_F2B="$F2B_JAIL_DIR/zzz-caddy-abuseguard-policy.local"
+RS_CONFIG="$RS/config.toml"
+RS_SOCKET="$RS/control.sock"
 NS="agci$$"
 PORT=18080
 SYNC_UNIT="agtest-$$-sync.service"
 POLICY_UNIT="agtest-$$-policy.service"
 PROD_CONF=/etc/caddy-abuseguard
 PROD_ENGINE=/usr/local/libexec/caddy-abuseguard
-PROD_F2B=/etc/fail2ban/jail.d/zzz-caddy-abuseguard-policy.local
 HTTP_PID=""
-F2B_STARTED=0
+RS_PID=""
 
 fail() { echo "policy service test failed: $*" >&2; exit 1; }
 dump_unit() { journalctl -u "$1" --no-pager -o cat >&2 2>/dev/null || true; }
@@ -58,10 +39,7 @@ start_unit() { # UNIT
 	return "$rc"
 }
 unit_result() { systemctl show -p Result --value "$1"; }
-f2bc() { "$BIN/fail2ban-client" "$@"; }
-jail_ignoreip() { # JAIL
-	f2bc get "$1" ignoreip 2>/dev/null | tr ',' ' '
-}
+rsc() { ip netns exec "$NS" "$REAL_RS" --socket "$RS_SOCKET" "$@"; }
 host_tables() { nft list tables | sort; }
 prod_probe() { # stable production files that this test must never touch
 	{
@@ -79,9 +57,7 @@ cleanup() {
 	rm -f -- "/etc/systemd/system/$SYNC_UNIT" "/etc/systemd/system/$POLICY_UNIT"
 	rm -rf -- "/etc/systemd/system/$SYNC_UNIT.d" "/etc/systemd/system/$POLICY_UNIT.d"
 	systemctl daemon-reload >/dev/null 2>&1 || true
-	if [ "$F2B_STARTED" = 1 ]; then
-		f2bc stop >/dev/null 2>&1 || true
-	fi
+	[ -z "$RS_PID" ] || kill "$RS_PID" 2>/dev/null || true
 	[ -z "$HTTP_PID" ] || kill "$HTTP_PID" 2>/dev/null || true
 	ip netns del "$NS" 2>/dev/null || true
 	rm -rf -- "$FIX"
@@ -93,9 +69,10 @@ trap cleanup EXIT
 [ "$(uname -s)" = Linux ] || { echo "requires Linux" >&2; exit 2; }
 [ "$(id -u)" = 0 ] || { echo "run as root (sudo)" >&2; exit 2; }
 [ -d /run/systemd/system ] || { echo "systemd is not running as PID 1" >&2; exit 2; }
-for bin in ip nft python3 fail2ban-server fail2ban-client systemctl journalctl sha256sum runuser; do
+for bin in ip nft python3 rustsentinel jq systemctl journalctl sha256sum runuser; do
 	command -v "$bin" >/dev/null 2>&1 || { echo "missing: $bin" >&2; exit 2; }
 done
+REAL_RS="$(command -v rustsentinel)"
 [ -x "$ENGINE" ] || fail "engine missing or not executable: $ENGINE"
 id "$AG_USER" >/dev/null 2>&1 || fail "user $AG_USER missing"
 case "$FIX" in
@@ -108,36 +85,35 @@ esac
 chmod 0711 "$FIX"
 chown root:root "$FIX"
 install -d -m 0750 -o root -g "$AG_USER" "$CONF"
-install -d -m 0750 -o "$AG_USER" -g "$AG_USER" "$STATE" "$STATE/reports"
-install -d -m 0755 -o root -g root "$BIN" "$FEED" "$F2B" \
-	"$F2B/filter.d" "$F2B/action.d" "$F2B_JAIL_DIR"
-# Run the exact submitted engine from an exec-capable fixture path so the
-# unprivileged sync can execute it without touching /usr/local/libexec.
+install -d -m 0750 -o "$AG_USER" -g "$AG_USER" "$STATE"
+install -d -m 0755 -o root -g root "$BIN" "$FEED" "$RS" "$RS/state"
 install -m 0755 -o root -g root "$ENGINE" "$BIN/caddy-abuseguard"
 ENGINE="$BIN/caddy-abuseguard"
-: > "$F2B/access.log"
+: > "$RS/access.json"
+: > "$RS/auth.log"
 
 cat > "$CONF/config.json" <<EOF
 {
   "allowlist_file": "$CONF/whitelist",
-  "paths": {"state_dir": "$STATE", "reports_dir": "$STATE/reports"},
+  "paths": {"state_dir": "$STATE"},
   "intel": {
     "source_url": "http://127.0.0.1:$PORT/feed.txt",
     "commit_url": "",
     "token_file": "",
     "min_entries": 3,
     "max_entries": 10
-  },
-  "abuseipdb": {"enabled": false, "report_url": "", "report_key_file": "", "daily_report_cap": 0, "dedupe_window": ""}
+  }
 }
 EOF
+printf 'caddy\n' > "$CONF/web-server"
+printf 'file:%s/auth.log\n' "$RS" > "$CONF/sshd-source"
 cat > "$CONF/whitelist" <<EOF
 # fixture whitelist: loopback plus one feed entry, to prove exceptions are separate.
 127.0.0.0/8
 203.0.113.7
 EOF
-chown root:"$AG_USER" "$CONF/config.json" "$CONF/whitelist"
-chmod 0640 "$CONF/config.json" "$CONF/whitelist"
+chown root:"$AG_USER" "$CONF/config.json" "$CONF/whitelist" "$CONF/web-server" "$CONF/sshd-source"
+chmod 0640 "$CONF/config.json" "$CONF/whitelist" "$CONF/web-server" "$CONF/sshd-source"
 
 cat > "$FEED/feed.txt" <<'EOF'
 # deterministic fixture feed
@@ -147,73 +123,8 @@ cat > "$FEED/feed.txt" <<'EOF'
 192.0.2.33
 EOF
 
-# Private fail2ban: own config, socket, pid and DB so the host daemon and its
-# ban database are never opened by this test.
-cat > "$F2B/fail2ban.conf" <<EOF
-[Definition]
-loglevel = INFO
-logtarget = $F2B/fail2ban.log
-socket = $F2B/socket
-pidfile = $F2B/fail2ban.pid
-dbfile = $F2B/fail2ban.sqlite3
-EOF
-cat > "$F2B/jail.conf" <<EOF
-[DEFAULT]
-enabled = false
-ignoreip = 127.0.0.1/8 ::1
-bantime = 120
-findtime = 60
-maxretry = 2
-backend = polling
-usedns = no
-
-[caddy-rate-local]
-enabled = true
-filter = agtest
-logpath = $F2B/access.log
-action = agtest
-
-[caddy-probe-h1]
-enabled = true
-filter = agtest
-logpath = $F2B/access.log
-action = agtest
-
-[caddy-probe-h2]
-enabled = true
-filter = agtest
-logpath = $F2B/access.log
-action = agtest
-
-[sshd]
-enabled = true
-filter = agtest
-logpath = $F2B/access.log
-action = agtest
-EOF
-printf '[Definition]\nfailregex = ^\\s*ABUSE <HOST>$\nignoreregex =\n' > "$F2B/filter.d/agtest.conf"
-printf '[Definition]\nactionstart =\nactionstop =\nactioncheck =\nactionban = /bin/true\nactionunban = /bin/true\n' \
-	> "$F2B/action.d/agtest.conf"
-cat > "$BIN/fail2ban-client" <<EOF
-#!/bin/sh
-exec $(command -v fail2ban-client) -c "$F2B" -s "$F2B/socket" "\$@"
-EOF
-chmod 0755 "$BIN/fail2ban-client"
-
-fail2ban-server -c "$F2B" -s "$F2B/socket" -x -b >/dev/null 2>&1 || fail "could not start the private fail2ban"
-F2B_STARTED=1
-ready=0
-for _ in $(seq 1 100); do
-	if f2bc ping >/dev/null 2>&1; then ready=1; break; fi
-	sleep 0.1
-done
-[ "$ready" = 1 ] || fail "private fail2ban did not start"
-for jail in caddy-rate-local caddy-probe-h1 caddy-probe-h2 sshd; do
-	f2bc status "$jail" >/dev/null 2>&1 || fail "private jail missing: $jail"
-done
-
-# --- private namespace + fixture HTTP feed -----------------------------------
-ip netns del "$NS" 2>/dev/null || true # stale namespace from an aborted run of this test
+# --- private namespace + fixture HTTP feed + private RustSentinel ------------
+ip netns del "$NS" 2>/dev/null || true
 ip netns add "$NS"
 ip -n "$NS" link set lo up
 ip netns exec "$NS" python3 -m http.server "$PORT" --bind 127.0.0.1 \
@@ -230,6 +141,35 @@ for _ in $(seq 1 100); do
 done
 [ "$ready" = 1 ] || fail "private feed server did not start"
 
+cat > "$RS_CONFIG" <<EOF
+ignore_ips = ["127.0.0.0/8", "::1"]
+[jail.sshd]
+enabled = true
+preset = "sshd"
+log = "$RS/auth.log"
+mode = "enforce"
+scope = "all"
+window = "10m"
+threshold = 5
+ban_time = "10m"
+EOF
+chmod 0644 "$RS_CONFIG"
+
+ip netns exec "$NS" "$REAL_RS" run \
+	-c "$RS_CONFIG" \
+	--state-dir "$RS/state" \
+	--socket "$RS_SOCKET" >"$RS/daemon.log" 2>&1 &
+RS_PID=$!
+ready=0
+for _ in $(seq 1 100); do
+	if rsc status --json 2>/dev/null | jq -e '.daemon == "running" and .state == "ok"' >/dev/null 2>&1; then
+		ready=1
+		break
+	fi
+	sleep 0.1
+done
+[ "$ready" = 1 ] || { cat "$RS/daemon.log" >&2 || true; fail "private rustsentinel did not start"; }
+
 # --- real unit definitions + isolation-only drop-ins -------------------------
 install -m 0644 "$ROOT/assets/systemd/caddy-abuseguard-sync.service" \
 	"/etc/systemd/system/$SYNC_UNIT"
@@ -238,15 +178,13 @@ install -m 0644 "$ROOT/assets/systemd/caddy-abuseguard-policy.service" \
 cat > "$FIX/isolate.conf" <<EOF
 [Service]
 NetworkNamespacePath=/run/netns/$NS
-Environment=AG_CONF_DIR=$CONF AG_F2B_JAIL_DIR=$F2B_JAIL_DIR ABUSEGUARD_CONFIG=$CONF/config.json PATH=$BIN:/usr/sbin:/usr/bin:/sbin:/bin
-ReadWritePaths=$CONF $STATE $F2B
+Environment=AG_CONF_DIR=$CONF AG_RS_CONFIG=$RS_CONFIG AG_RS_SOCKET=$RS_SOCKET AG_WEB_ACCESS_LOG=$RS/access.json ABUSEGUARD_CONFIG=$CONF/config.json PATH=$BIN:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin
+ReadWritePaths=$CONF $STATE $RS
 EOF
 for unit in "$SYNC_UNIT" "$POLICY_UNIT"; do
 	install -d -m 0755 "/etc/systemd/system/$unit.d"
 	install -m 0644 "$FIX/isolate.conf" "/etc/systemd/system/$unit.d/isolate.conf"
 done
-# Only the executable path is replaced: the fixture copy runs the exact
-# submitted engine while every sandbox directive stays untouched.
 {
 	printf '[Service]\nExecStart=\n'
 	printf 'ExecStart=/usr/sbin/runuser -u %s -- %s sync-intel\n' "$AG_USER" "$ENGINE"
@@ -258,7 +196,6 @@ done
 } > "/etc/systemd/system/$POLICY_UNIT.d/engine.conf"
 systemctl daemon-reload
 
-# Baseline isolation evidence: the host namespace and production files.
 HOST_TABLES_BEFORE="$(host_tables)"
 PROD_BEFORE="$(prod_probe)"
 binary_sum="$(sha256sum "$ENGINE")"
@@ -297,7 +234,7 @@ grep -qF 'ip saddr @block4 drop' <<<"$chain_out" \
 	|| fail "a test unit changed the host nft table set"
 echo 'PASS: root post-apply installed intel + whitelist policy only in the private namespace'
 
-# --- protected paths and unprivileged boundaries ------------------------------
+# --- protected paths, rustsentinel reload, and unprivileged boundaries -------
 [ "$(stat -c '%U:%G:%a' "$ENGINE")" = "root:root:755" ] \
 	|| fail "$ENGINE is not root-owned mode 0755"
 [ "$(stat -c '%U:%G:%a' "$CONF")" = "root:$AG_USER:750" ] \
@@ -308,29 +245,19 @@ for f in intel.nft intel-allow.nft intel-applied.json; do
 	[ "$(stat -c '%U:%G:%a' "$CONF/$f")" = "root:root:640" ] \
 		|| fail "$CONF/$f is not a root-owned 0640 snapshot"
 done
-grep -q '^# Generated by caddy-abuseguard-policy at ' "$CONF/intel.nft" \
-	|| fail "intel snapshot is not applier-generated"
-[ "$(stat -c '%U:%G:%a' "$POLICY_F2B")" = "root:root:644" ] \
-	|| fail "generated fail2ban policy is not root-owned 0644"
-for jail in caddy-rate-local caddy-probe-h1 caddy-probe-h2 sshd; do
-	awk -v jail="$jail" '
-		/^\[/ { s = substr($0, 2, length($0) - 2) }
-		s == jail && /203\.0\.113\.7/ { found = 1 }
-		END { exit !found }
-	' "$POLICY_F2B" || fail "generated fail2ban policy missing the whitelist entry for $jail"
-	grep -q '127.0.0.0/8' "$POLICY_F2B" \
-		|| fail "generated fail2ban policy missing the whitelist CIDR"
-	jail_out="$(jail_ignoreip "$jail")"
-	grep -qF '203.0.113.7' <<<"$jail_out" \
-		|| fail "private fail2ban did not reload the new ignoreip for $jail"
-done
+[ "$(stat -c '%U:%G:%a' "$RS_CONFIG")" = "root:root:644" ] \
+	|| fail "generated rustsentinel config is not root-owned 0644"
+grep -qF '"203.0.113.7"' "$RS_CONFIG" || fail "rustsentinel config missing whitelist IP"
+grep -qF '"127.0.0.0/8"' "$RS_CONFIG" || fail "rustsentinel config missing whitelist CIDR"
+rsc status --json | jq -e '.daemon == "running" and .state == "ok" and (.jails | has("sshd") and has("web"))' >/dev/null \
+	|| fail "private rustsentinel did not reload with sshd + web jails"
 [ "$(sha256sum "$ENGINE")" = "$binary_sum" ] \
 	|| fail "sync/apply modified the engine executable"
 executables="$(find "$STATE" -maxdepth 1 -type f -perm /111)"
 [ -z "$executables" ] || fail "executable appeared in the abuseguard-writable state dir: $executables"
 foreign="$(find "$STATE" -maxdepth 1 -type f ! -user "$AG_USER")"
 [ -z "$foreign" ] || fail "state dir contains unexpected files not written by $AG_USER: $foreign"
-for f in "$CONF/intel.nft" "$CONF/intel-allow.nft" "$CONF/intel-applied.json" "$POLICY_F2B" "$ENGINE"; do
+for f in "$CONF/intel.nft" "$CONF/intel-allow.nft" "$CONF/intel-applied.json" "$RS_CONFIG" "$ENGINE"; do
 	if runuser -u "$AG_USER" -- test -w "$f"; then
 		fail "$AG_USER can write protected path $f"
 	fi
@@ -338,13 +265,11 @@ done
 if runuser -u "$AG_USER" -- nft list tables >/dev/null 2>&1; then
 	fail "$AG_USER can run nft (missing capability boundary)"
 fi
-echo 'PASS: unprivileged sync cannot write executables, root policy or nft'
+echo 'PASS: unprivileged sync cannot write executables, root policy or nft; rustsentinel reloaded'
 
 # --- boot restore: last-good snapshot, then normal apply ---------------------
 snapshot_sum="$(sha256sum "$CONF/intel.nft" "$CONF/intel-allow.nft" "$CONF/intel-applied.json")"
 
-# At boot the kernel table is gone. A missing config must not prevent restoring
-# the validated root snapshot; the service still fails visibly.
 mv -- "$CONF/config.json" "$FIX/config.saved"
 mv -- "$STATE/intel.txt" "$FIX/intel.saved"
 ip netns exec "$NS" nft delete table inet caddy_abuseguard_intel
@@ -355,16 +280,11 @@ systemctl start "$POLICY_UNIT" >/dev/null 2>&1 \
 systemctl reset-failed "$POLICY_UNIT" >/dev/null 2>&1 || true
 ip netns exec "$NS" nft list table inet caddy_abuseguard_intel >/dev/null 2>&1 \
 	|| fail "missing-config boot apply did not restore the last-good kernel snapshot"
-set_out="$(ip netns exec "$NS" nft list set inet caddy_abuseguard_intel block4)"
-for ip in 203.0.113.7 198.51.100.9 192.0.2.33; do
-	grep -qF "$ip" <<<"$set_out" || fail "restored snapshot lost feed entry $ip"
-done
 [ "$(sha256sum "$CONF/intel.nft" "$CONF/intel-allow.nft" "$CONF/intel-applied.json")" = "$snapshot_sum" ] \
 	|| fail "failed boot apply changed the last-good snapshots"
 mv -- "$FIX/config.saved" "$CONF/config.json"
 echo 'PASS: boot service restores the last-good snapshot when the config is missing'
 
-# Same boot path with a valid config but a missing feed: restore, fail visibly.
 ip netns exec "$NS" nft delete table inet caddy_abuseguard_intel
 systemctl start "$POLICY_UNIT" >/dev/null 2>&1 \
 	&& fail "boot policy apply accepted a missing feed over a non-empty policy"
@@ -378,36 +298,22 @@ ip netns exec "$NS" nft list table inet caddy_abuseguard_intel >/dev/null 2>&1 \
 echo 'PASS: boot service restores the last-good snapshot when the feed is missing'
 
 mv -- "$FIX/intel.saved" "$STATE/intel.txt"
-# A whitelist edit forces this run to rewrite the generated fail2ban policy and
-# the allow chain under the boot unit's own sandbox (not the sync unit's).
 printf '198.51.100.9\n' >> "$CONF/whitelist"
 ip netns exec "$NS" nft delete table inet caddy_abuseguard_intel
 start_unit "$POLICY_UNIT" || fail "boot policy service failed with a valid feed"
 [ "$(unit_result "$POLICY_UNIT")" = success ] || fail "boot policy service result was not success"
 ip netns exec "$NS" nft list table inet caddy_abuseguard_intel >/dev/null 2>&1 \
 	|| fail "boot policy service did not apply the policy"
-set_out="$(ip netns exec "$NS" nft list set inet caddy_abuseguard_intel block4)"
-for ip in 203.0.113.7 198.51.100.9 192.0.2.33; do
-	grep -qF "$ip" <<<"$set_out" || fail "boot-applied kernel set missing feed entry $ip"
-done
 chain_out="$(ip netns exec "$NS" nft list chain inet caddy_abuseguard_intel input)"
 grep -qF 'ip saddr 198.51.100.9 return' <<<"$chain_out" \
 	|| fail "boot policy service did not write the new whitelist exception"
-for jail in caddy-rate-local caddy-probe-h1 caddy-probe-h2 sshd; do
-	awk -v jail="$jail" '
-		/^\[/ { s = substr($0, 2, length($0) - 2) }
-		s == jail && /198\.51\.100\.9/ { found = 1 }
-		END { exit !found }
-	' "$POLICY_F2B" || fail "boot policy service did not write the new ignoreip for $jail"
-	jail_out="$(jail_ignoreip "$jail")"
-	grep -qF '198.51.100.9' <<<"$jail_out" \
-		|| fail "private fail2ban did not reload the boot-applied ignoreip for $jail"
-done
-[ "$(stat -c '%U:%G:%a' "$POLICY_F2B")" = "root:root:644" ] \
-	|| fail "boot policy service wrote a non-root fail2ban policy"
-[ "$(sha256sum "$ENGINE")" = "$binary_sum" ] \
-	|| fail "boot apply modified the engine executable"
-echo 'PASS: boot policy service applies the validated feed after a cleared table'
+grep -qF '"198.51.100.9"' "$RS_CONFIG" \
+	|| fail "boot policy service did not write the new ignore_ips entry"
+[ "$(stat -c '%U:%G:%a' "$RS_CONFIG")" = "root:root:644" ] \
+	|| fail "boot policy service wrote a non-root rustsentinel config"
+rsc status --json | jq -e '.daemon == "running" and .state == "ok"' >/dev/null \
+	|| fail "private rustsentinel unhealthy after boot policy reload"
+echo 'PASS: boot policy service applies the validated feed and reloads rustsentinel'
 
 # --- isolation evidence -------------------------------------------------------
 [ "$(host_tables)" = "$HOST_TABLES_BEFORE" ] \

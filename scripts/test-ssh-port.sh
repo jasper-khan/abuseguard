@@ -6,7 +6,6 @@ TMP="$(mktemp -d)"
 cleanup() {
 	rm -f -- "$TMP/panel.sh"
 	rm -f -- "$TMP/sshd_config"
-	rm -f -- "$TMP/report.local"
 	rm -f -- "$TMP/listen"
 	rm -f -- "$TMP/calls"
 	rm -f -- "$TMP/fw.nft"
@@ -31,7 +30,6 @@ eval "$(declare -f firewall_change_port | sed '1s/^firewall_change_port/real_fir
 SSHD_MAIN="$TMP/sshd_config"
 SSHD_DROPIN_DIR="$TMP/dropin"
 SSHD_DROPIN="$SSHD_DROPIN_DIR/99-abuseguard-port.conf"
-SSH_REPORT_JAIL="$TMP/report.local"
 FIREWALL_FILE="$TMP/fw.nft"
 mkdir "$SSHD_DROPIN_DIR"
 
@@ -106,7 +104,6 @@ firewall_check_conflicts() { return 0; }
 firewall_ports() { cat "$FIREWALL_FILE"; }
 firewall_save() { [ "$SAVE_FAIL" = 0 ] || return 1; printf '%s\n' "$1" | grep . | sort -u > "$FIREWALL_FILE"; printf 'save\n' >> "$TMP/calls"; return 0; }
 firewall_running() { return 0; }
-fail2ban-client() { printf 'f2b %s\n' "$*" >> "$TMP/calls"; return 0; }
 sleep() { :; }
 
 reset_all() {
@@ -117,7 +114,6 @@ reset_all() {
 	printf '22\n' > "$TMP/listen"
 	printf 'tcp 22 any\n' > "$FIREWALL_FILE"
 	: > "$TMP/calls"
-	printf '[sshd]\naction = caddy-abuseguard-queue[profile=ssh-bruteforce, transport=SSH, target_port=22, window="%%(findtime)s"]\n' > "$SSH_REPORT_JAIL"
 	SSH_CONNECTION=''
 	SOCKET_ACTIVE=0
 	RELOAD_FAIL=0
@@ -139,7 +135,6 @@ listening 22 && listening 2222 || fail 'both ports should listen after the switc
 called reload || fail 'sshd not reloaded'
 called 'fw open tcp 2222 any' || fail 'new port not opened'
 fw_open 22 || fail 'old port rule removed too early'
-grep -qF 'target_port=2222' "$SSH_REPORT_JAIL" || fail 'report port not synced'
 
 # Reconnecting on the new port, then closing the old one from the firewall menu:
 # the old Port directive and its firewall rule both go away.

@@ -37,7 +37,12 @@
 	log_append @caddy_abuseguard_method_safe method_class safe
 	log_append @caddy_abuseguard_method_write method_class write
 
-	# Legacy probe tag for existing caddy-probe-h1/h2 jails during G2 shadow.
+	# Query-free path and User-Agent for rustsentinel's native web scoring
+	# (headers/query/host stay excluded from the log).
+	log_append uri {http.request.uri.path}
+	log_append ua {http.request.header.User-Agent}
+
+	# Legacy probe tag for G2 shadow analyzer compatibility.
 	# /phpmyadmin and /cgi-bin are excluded by default so legitimate deployments
 	# keep working unchanged on upgrade.
 	@caddy_abuseguard_probe path /.env /.env/* /.git /.git/* /vendor/phpunit /vendor/phpunit/*
@@ -64,7 +69,8 @@
 			roll_keep 7
 			roll_keep_for 168h
 		}
-		# Keep client_ip + proto + status + appended low-cardinality tags; drop everything else.
+		# Keep client_ip + proto + method + status + query-free uri/ua + G2 tags;
+		# drop arbitrary headers, query strings, host, TLS and response headers.
 		format filter {
 			wrap json
 			fields {
@@ -73,7 +79,6 @@
 				request>host delete
 				request>remote_ip delete
 				request>remote_port delete
-				request>method delete
 				request>uri delete
 				resp_headers delete
 				user_id delete

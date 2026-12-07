@@ -13,7 +13,7 @@ use crate::allow::{canon_ip, load_allowlist, Allowlist};
 use crate::config::{load_config_at, read_key_file, Config};
 use crate::filelock::acquire_file_lock;
 use crate::http::query_escape;
-use crate::report::{format_utc_rfc3339, now_utc};
+use crate::util::{format_utc_rfc3339, now_utc};
 use crate::util::{go_duration_parse, io_err, logf, save_json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;

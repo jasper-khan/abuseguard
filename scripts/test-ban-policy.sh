@@ -35,7 +35,7 @@ export ABUSEGUARD_CONFIG="$(native_path "$TMP/config.json")"
 printf '{"allowlist_file":"%s"}\n' "$(native_path "$TMP/whitelist")" > "$ABUSEGUARD_CONFIG"
 printf '192.0.2.10\n2001:db8:1::/48\n' > "$TMP/whitelist"
 pause() { :; }
-fail2ban-client() { printf '%s\n' "$*" >> "$TMP/calls"; }
+rustsentinel() { printf '%s\n' "$*" >> "$TMP/calls"; }
 fail() { echo "ban policy test failed: $*" >&2; exit 1; }
 for ip in 192.0.2.10 192.0.2.0/24 2001:db8:1::1 2001:db8::/32; do
 	: > "$TMP/calls"
@@ -47,7 +47,7 @@ act_ban <<< '198.51.100.0/24' >/dev/null
 [ ! -s "$TMP/calls" ] || fail 'unsupported CIDR target reached banip'
 : > "$TMP/calls"
 act_ban <<< '198.51.100.10' >/dev/null
-grep -qx 'set caddy-rate-local banip 198.51.100.10' "$TMP/calls" || fail "non-whitelisted IP was not banned"
+grep -qx 'ban 198.51.100.10 90d' "$TMP/calls" || fail "non-whitelisted IP was not banned"
 printf 'invalid-whitelist\n' > "$TMP/whitelist"
 : > "$TMP/calls"
 act_ban <<< '198.51.100.10' >/dev/null

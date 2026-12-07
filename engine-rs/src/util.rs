@@ -1,9 +1,66 @@
-// util.rs — logging, atomic writes, JSON save, Go-style duration helpers.
+// util.rs — logging, atomic writes, JSON save, time/IP/duration helpers.
+use crate::allow::canon_ip;
 use std::fs;
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+
+pub fn now_utc() -> OffsetDateTime {
+    OffsetDateTime::now_utc()
+}
+
+fn trunc_to_second(t: OffsetDateTime) -> OffsetDateTime {
+    let d = t.date();
+    let tm = time::Time::from_hms(t.hour(), t.minute(), t.second()).unwrap_or(time::Time::MIDNIGHT);
+    d.with_time(tm).assume_utc()
+}
+
+// format_utc_rfc3339 prints whole-second RFC3339 ("2006-01-02T15:04:05Z").
+pub fn format_utc_rfc3339(t: OffsetDateTime) -> String {
+    trunc_to_second(t).format(&Rfc3339).unwrap_or_default()
+}
+
+pub fn stamp_format(t: OffsetDateTime) -> String {
+    format_utc_rfc3339(t)
+}
+
+// is_reportable_ip returns true for global unicast non-private IPv4/IPv6.
+pub fn is_reportable_ip(s: &str) -> bool {
+    let ip = match canon_ip(s.trim()) {
+        Some(ip) => ip,
+        None => return false,
+    };
+    fn is_global_unicast(ip: &IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                let o = u32::from(*v4);
+                !(o == 0
+                    || (o >> 24) == 127
+                    || (o >> 28) == 0xE
+                    || o == 0xFFFF_FFFF
+                    || v4.is_link_local())
+            }
+            IpAddr::V6(v6) => {
+                let seg = u128::from(*v6);
+                !(seg == 0
+                    || seg == 1
+                    || (seg >> 120) == 0xFF
+                    || (seg >> 118) == 0x3FA)
+            }
+        }
+    }
+    fn is_private(ip: &IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => v4.is_private(),
+            IpAddr::V6(v6) => (u128::from(*v6) >> 121) == 0b1111_110,
+        }
+    }
+    is_global_unicast(&ip) && !is_private(&ip)
+}
 
 // site_id_for_domain returns a stable anonymous identifier (`s_<8hex>`) without
 // embedding the site hostname in access logs.
@@ -193,61 +250,6 @@ pub fn go_duration_parse(s: &str) -> Result<Duration, String> {
     Ok(Duration::from_nanos(total as u64))
 }
 
-// parse_duration_default mirrors parseDurationDefault: "" or invalid -> default.
-pub fn parse_duration_default(s: &str, def: Duration) -> Duration {
-    if s.is_empty() {
-        return def;
-    }
-    match go_duration_parse(s) {
-        Ok(d) => d,
-        Err(_) => def,
-    }
-}
-
-// format_go_duration mirrors time.Duration.String().
-pub fn format_go_duration(d: Duration) -> String {
-    let nanos = d.as_nanos();
-    if nanos == 0 {
-        return "0s".to_string();
-    }
-    let mut out = String::new();
-    if nanos < 1_000_000_000 {
-        // sub-second: use ms/us/ns units
-        let (val, unit) = if nanos % 1_000_000 == 0 {
-            (
-                nanos / 1_000_000,
-                if nanos % 1_000_000_000 == 0 {
-                    "ms"
-                } else {
-                    "ms"
-                },
-            )
-        } else if nanos % 1_000 == 0 {
-            (nanos / 1_000, "us")
-        } else {
-            (nanos, "ns")
-        };
-        return format!("{}{}", val, unit);
-    }
-    let h = nanos / 3_600_000_000_000;
-    let m = (nanos % 3_600_000_000_000) / 60_000_000_000;
-    let s = nanos % 60_000_000_000;
-    if h > 0 {
-        out.push_str(&format!("{}h", h));
-    }
-    if h > 0 || m > 0 {
-        out.push_str(&format!("{}m", m));
-    }
-    if s % 1_000_000_000 == 0 {
-        out.push_str(&format!("{}s", s / 1_000_000_000));
-    } else {
-        let frac = format!("{:09}", s % 1_000_000_000);
-        let frac = frac.trim_end_matches('0');
-        out.push_str(&format!("{}.{}s", s / 1_000_000_000, frac));
-    }
-    out
-}
-
 // prefer_local_bin_path ensures /usr/local/bin precedes /usr/bin and /bin (on
 // usrmerge Debian/Ubuntu /bin -> /usr/bin) without overriding earlier custom dirs.
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -279,13 +281,20 @@ pub fn prefer_local_bin_path(raw: &str) -> String {
     out.join(":")
 }
 
-// Called at single-threaded process startup so fail2ban-client in /usr/local/bin
-// is found even under stripped PATH (e.g. cron or custom sudo secure_path).
+// Called at single-threaded process startup so /usr/local/bin and
+// /usr/local/sbin (rustsentinel) are found even under stripped PATH.
 pub fn ensure_local_bin_in_path() {
     #[cfg(unix)]
     {
         let cur = std::env::var("PATH").unwrap_or_default();
-        let next = prefer_local_bin_path(&cur);
+        let mut next = prefer_local_bin_path(&cur);
+        if !next.split(':').any(|d| d == "/usr/local/sbin") {
+            if next.is_empty() {
+                next = "/usr/local/sbin".to_string();
+            } else {
+                next.push_str(":/usr/local/sbin");
+            }
+        }
         if next != cur {
             std::env::set_var("PATH", next);
         }
@@ -348,31 +357,6 @@ mod tests {
         );
         assert!(go_duration_parse("ten minutes").is_err());
         assert!(go_duration_parse("1.5h").unwrap() == Duration::from_secs(5400));
-    }
-
-    #[test]
-    fn format_go_durations() {
-        assert_eq!(format_go_duration(Duration::ZERO), "0s");
-        assert_eq!(format_go_duration(Duration::from_secs(90)), "1m30s");
-        assert_eq!(format_go_duration(Duration::from_millis(500)), "500ms");
-        assert_eq!(format_go_duration(Duration::from_secs(3600)), "1h0m0s");
-        assert_eq!(format_go_duration(Duration::from_secs(65)), "1m5s");
-    }
-
-    #[test]
-    fn duration_default() {
-        assert_eq!(
-            parse_duration_default("", Duration::from_secs(900)),
-            Duration::from_secs(900)
-        );
-        assert_eq!(
-            parse_duration_default("bogus", Duration::from_secs(900)),
-            Duration::from_secs(900)
-        );
-        assert_eq!(
-            parse_duration_default("15m", Duration::from_secs(900)),
-            Duration::from_secs(900)
-        );
     }
 
     #[test]

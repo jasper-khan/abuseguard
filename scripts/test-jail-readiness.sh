@@ -1,63 +1,76 @@
 #!/usr/bin/env bash
-# Use Fail2Ban's real configuration loader to reproduce a later SSH override.
+# Exercise verify_rustsentinel_ready() from install.sh against config validation,
+# startup polling, degraded state, and missing required jails (sshd/web).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"
-mkdir "$TMP/jail.d" "$TMP/filter.d"
 cleanup() {
-	rm -f -- "$TMP/fail2ban.conf"
-	rm -f -- "$TMP/jail.conf"
-	rm -f -- "$TMP/jail.d/zz-caddy-abuseguard-report.local"
-	rm -f -- "$TMP/jail.d/zz-disable-sshd.local"
-	rm -f -- "$TMP/filter.d/test.conf"
-	rm -f -- "$TMP/auth.log"
-	rm -f -- "$TMP/error"
-	rmdir -- "$TMP/jail.d" "$TMP/filter.d" "$TMP"
+	rm -f -- "$TMP/rs-mock" "$TMP/calls" "$TMP/error" "$TMP/config.toml"
+	rmdir -- "$TMP"
 }
 trap cleanup EXIT
-cp /etc/fail2ban/fail2ban.conf "$TMP/fail2ban.conf"
-eval "$(awk '/^verify_fail2ban_jails\(\) \{/ {p=1} p {print} p && /^}$/ {exit}' "$ROOT/install.sh")"
-die() { echo "$*" >&2; exit 1; }
-fail2ban-client() { command fail2ban-client -c "$TMP" "$@"; }
-cat > "$TMP/filter.d/test.conf" <<'EOF'
-[Definition]
-failregex = ^<HOST> rejected$
-EOF
-touch "$TMP/auth.log"
-cat > "$TMP/jail.conf" <<EOF
-[DEFAULT]
-enabled = true
-filter = test
-logpath = $TMP/auth.log
-backend = polling
-action =
-EOF
-for jail in caddy-rate-local caddy-probe-h1 caddy-probe-h2 sshd; do
-	printf '\n[%s]\n' "$jail" >> "$TMP/jail.conf"
-done
-printf '[sshd]\nenabled = true\n' > "$TMP/jail.d/zz-caddy-abuseguard-report.local"
-printf '[sshd]\nenabled = false\n' > "$TMP/jail.d/zz-disable-sshd.local"
-if (trap - EXIT; verify_fail2ban_jails config) 2> "$TMP/error"; then
-	die 'later SSH disable override was accepted'
-fi
-grep -q '未启用 sshd' "$TMP/error"
-printf '[sshd]\nenabled = true\n' > "$TMP/jail.d/zz-disable-sshd.local"
-verify_fail2ban_jails config
 
-# Service activation alone is not readiness; allow startup delay but fail if
-# one required jail remains unavailable.
-calls=0
+eval "$(awk '/^verify_rustsentinel_ready\(\) \{/ {p=1} p {print} p && /^}$/ {exit}' "$ROOT/install.sh")"
+die() { echo "$*" >&2; exit 1; }
 sleep() { :; }
-fail2ban-client() {
-	[ "$1" = status ] || return 2
-	calls=$((calls + 1))
-	[ "$calls" -gt 6 ]
-}
-verify_fail2ban_jails running
-[ "$calls" -eq 12 ]
-fail2ban-client() { [ "$2" != sshd ]; }
-if (trap - EXIT; verify_fail2ban_jails running) 2> "$TMP/error"; then
-	die 'missing runtime SSH jail was accepted'
+systemctl() { return 0; }
+
+RS_BIN="$TMP/rs-mock"
+RS_CONFIG="$TMP/config.toml"
+RS_SOCKET="$TMP/control.sock"
+: > "$RS_CONFIG"
+
+cat > "$RS_BIN" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+	check)
+		[ "${CHECK_RC:-0}" = 0 ]
+		exit $?
+		;;
+	--socket)
+		shift 2
+		[ "${1:-}" = status ] && [ "${2:-}" = --json ] || exit 2
+		n=0
+		[ -f "$CALLS_FILE" ] && n="$(cat "$CALLS_FILE")"
+		n=$((n + 1))
+		printf '%s' "$n" > "$CALLS_FILE"
+		if [ "$n" -le "${WARMUP_FAILS:-0}" ]; then
+			exit 1
+		fi
+		printf '%s\n' "$STATUS_JSON"
+		;;
+	*) exit 2 ;;
+esac
+MOCK
+chmod 0755 "$RS_BIN"
+export CALLS_FILE="$TMP/calls"
+
+# 1. Config validation failure aborts immediately.
+if (trap - EXIT; CHECK_RC=1 verify_rustsentinel_ready) 2> "$TMP/error"; then
+	die 'invalid rustsentinel config was accepted'
 fi
-grep -q 'sshd' "$TMP/error"
-echo 'jail readiness tests: pass'
+grep -q '配置校验失败' "$TMP/error"
+
+# 2. Degraded daemon state is rejected.
+: > "$CALLS_FILE"
+if (trap - EXIT; STATUS_JSON='{"daemon":"running","state":"degraded","jails":{"sshd":{},"web":{}}}' verify_rustsentinel_ready) 2> "$TMP/error"; then
+	die 'degraded rustsentinel state was accepted'
+fi
+
+# 3. Missing web or sshd jail is rejected.
+: > "$CALLS_FILE"
+if (trap - EXIT; STATUS_JSON='{"daemon":"running","state":"ok","jails":{"sshd":{}}}' verify_rustsentinel_ready) 2> "$TMP/error"; then
+	die 'missing web jail was accepted'
+fi
+: > "$CALLS_FILE"
+if (trap - EXIT; STATUS_JSON='{"daemon":"running","state":"ok","jails":{"web":{}}}' verify_rustsentinel_ready) 2> "$TMP/error"; then
+	die 'missing sshd jail was accepted'
+fi
+
+# 4. Startup delay retries succeed once daemon reports running + ok + both jails.
+: > "$CALLS_FILE"
+WARMUP_FAILS=3 STATUS_JSON='{"daemon":"running","state":"ok","jails":{"sshd":{},"web":{}}}' verify_rustsentinel_ready
+[ "$(cat "$CALLS_FILE")" -eq 4 ] || die "expected 4 status polls, got $(cat "$CALLS_FILE")"
+
+echo 'rustsentinel readiness tests: pass'

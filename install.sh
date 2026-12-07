@@ -2,8 +2,8 @@
 # AbuseGuard installer for Debian/Ubuntu (amd64/arm64).
 #
 # Installs the selected reverse proxy (Caddy, or distro Nginx + Certbot DNS),
-# fail2ban-rs jails that block abusive IPs with nftables, a threat-intel sync,
-# an optional AbuseIPDB auto-reporter, and the `ag` control panel.
+# RustSentinel (Web + SSH brute-force bans in nftables), a threat-intel sync,
+# and the `ag` control panel.
 #
 # Usage:
 #   sudo ./install.sh                        # Caddy (default), prebuilt engine
@@ -11,7 +11,8 @@
 #   sudo ./install.sh --from-source          # build the Rust engine here (needs `cargo`)
 #   sudo ./install.sh --proxy=nginx --from-source
 #   sudo ABUSEGUARD_ENGINE_BIN=/path/engine ./install.sh
-#   sudo ABUSEGUARD_FAIL2BAN_ARCHIVE=/path/fail2ban-rs.tar.gz ./install.sh
+#   sudo ABUSEGUARD_RUSTSENTINEL_BIN=/path/rustsentinel ./install.sh
+#   sudo ABUSEGUARD_RUSTSENTINEL_ARCHIVE=/path/rustsentinel.tar.gz ./install.sh
 #
 # The reverse proxy is chosen once on the first install and recorded in
 # /etc/caddy-abuseguard/web-server. Later runs must not switch it.
@@ -20,7 +21,7 @@ set -euo pipefail
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ABUSEGUARD_REPO="${ABUSEGUARD_REPO:-jasper-khan/abuseguard}"
-FAIL2BAN_RS_REPO="${ABUSEGUARD_FAIL2BAN_REPO:-jasper-khan/fail2ban-rs}"
+RUSTSENTINEL_REPO="${ABUSEGUARD_RUSTSENTINEL_REPO:-jasper-khan/RustSentinel}"
 
 # All downloads come straight from GitHub; there is no built-in mirror or
 # proxy chain. A user behind a blocked network sets the standard
@@ -49,12 +50,18 @@ gh_fetch() {
 # config root. Production always uses /etc/caddy-abuseguard.
 CONF_DIR="${ABUSEGUARD_CONF_DIR:-/etc/caddy-abuseguard}"
 STATE_DIR=/var/lib/caddy-abuseguard
-REPORTS_DIR="$STATE_DIR/reports"
 LOG_DIR=/var/log/caddy
 LIBEXEC_DIR=/usr/local/libexec
 ENGINE_BIN="$LIBEXEC_DIR/caddy-abuseguard"
 POLICY_UNIT_DIR=/etc/systemd/system
 PANEL_BIN=/usr/local/bin/ag
+RS_BIN="${RS_BIN:-/usr/local/sbin/rustsentinel}"
+RS_UNIT="${RS_UNIT:-/etc/systemd/system/rustsentinel.service}"
+RS_DROPIN_DIR="${RS_DROPIN_DIR:-/etc/systemd/system/rustsentinel.service.d}"
+RS_DROPIN="$RS_DROPIN_DIR/10-abuseguard.conf"
+RS_ETC="${RS_ETC:-/etc/rustsentinel}"
+RS_CONFIG="$RS_ETC/config.toml"
+RS_SOCKET="${RS_SOCKET:-/run/rustsentinel/control.sock}"
 CADDY_BIN=/usr/local/bin/caddy
 CADDY_SERVICE=/etc/systemd/system/caddy.service
 CADDY_ETC=/etc/caddy
@@ -405,60 +412,29 @@ latest_release_tag() {
 	printf '%s' "$tag"
 }
 
-latest_fail2ban_rs_version() {
+latest_rustsentinel_version() {
 	local url tag
 	url="$(curl -fsSL --connect-timeout 10 --max-time 30 -o /dev/null -w '%{url_effective}' \
-		"https://github.com/$FAIL2BAN_RS_REPO/releases/latest")" || return 1
-	case "$url" in *"https://github.com/$FAIL2BAN_RS_REPO/releases/tag/"*) ;; *) return 1 ;; esac
+		"https://github.com/$RUSTSENTINEL_REPO/releases/latest")" || return 1
+	case "$url" in *"https://github.com/$RUSTSENTINEL_REPO/releases/tag/"*) ;; *) return 1 ;; esac
 	tag="${url##*/}"
 	[[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
 	printf '%s' "${tag#v}"
 }
 
-# detect_ssh_port -- print the TCP port sshd actually listens on. Prefer the
-# live listener (covers custom and socket-activated ports), fall back to the
-# effective sshd config. Prints nothing when neither source is usable.
-detect_ssh_port() {
-	local p=""
-	p="$(ss -H -tlnp 2>/dev/null | awk '/sshd/ { n = split($4, a, ":"); print a[n] }' | sort -un | head -n 1)" || p=""
-	if [ -z "$p" ]; then
-		p="$(sshd -T 2>/dev/null | awk '$1 == "port" { print $2; exit }')" || p=""
+detect_ssh_source() {
+	if systemctl is-active --quiet ssh.socket 2>/dev/null; then
+		printf 'file:/var/log/auth.log'
+	elif systemctl list-unit-files ssh.service --no-legend 2>/dev/null | grep -q .; then
+		printf 'journal:ssh.service'
+	elif systemctl list-unit-files sshd.service --no-legend 2>/dev/null | grep -q .; then
+		printf 'journal:sshd.service'
+	else
+		printf 'file:/var/log/auth.log'
 	fi
-	case "$p" in ''|*[!0-9]*) return 1 ;; esac
-	printf '%s' "$p"
 }
 
-verify_fail2ban_jails() {
-	local mode="$1" jail dump missing attempt
-	local jails="caddy-rate-local caddy-probe-h1 caddy-probe-h2 sshd"
-	if [ "$mode" = config ]; then
-		dump="$(fail2ban-client -d)" || die "无法读取 fail2ban 的有效配置。"
-		for jail in $jails; do
-			if ! grep -Fq "['add', '$jail', " <<< "$dump"; then
-				die "fail2ban 有效配置未启用 $jail。请检查 /etc/fail2ban/jail.local 和 jail.d/*.local 中的 enabled 覆盖（后加载的文件优先），解决冲突后重新安装。"
-			fi
-		done
-		return
-	fi
-	# systemd can report active before Fail2Ban finishes creating its jails.
-	for attempt in {1..10}; do
-		missing=""
-		for jail in $jails; do
-			fail2ban-client status "$jail" >/dev/null 2>&1 || missing="$missing $jail"
-		done
-		[ -n "$missing" ] || return 0
-		sleep 1
-	done
-	die "fail2ban 已启动，但以下防护未运行：$missing。请检查 fail2ban 日志；安装未完成。"
-}
-
-# --- fail2ban upgrade safety -------------------------------------------------
-# "idle" stops log detection while each jail's existing nft bans stay enforced,
-# so a half-replaced config never acts on live traffic; a full stop is only
-# the fallback when idle is unavailable.
-FAIL2BAN_PAUSED=0
-FAIL2BAN_STOPPED=0
-FAIL2BAN_SOCKET_STOPPED=0
+# --- RustSentinel staging, cutover & upgrade safety --------------------------
 ENGINE_SWAPPED=0
 ENGINE_BACKUP=""
 PANEL_WORKDIR=""
@@ -467,493 +443,323 @@ UNIT_ROLLBACK_DIR=""
 INSTALL_COMPLETE=0
 STAGED_BIN=""
 STAGED_RELEASE_BIN=""
-F2B_ROLLBACK_DIR=""
-PAUSE_JAILS="caddy-rate-local caddy-probe-h1 caddy-probe-h2 sshd"
-PAUSED_JAILS_DONE=""
-# Root-only test hook (scripts/test-native-policy.sh); production uses /etc.
-F2B_ETC="${F2B_ETC:-/etc/fail2ban}"
-POLICY_F2B="$F2B_ETC/jail.d/zzz-caddy-abuseguard-policy.local"
-F2B_BIN_DIR="${F2B_BIN_DIR:-/usr/local/bin}"
-F2B_UNIT_DIR="${F2B_UNIT_DIR:-/usr/local/lib/systemd/system}"
-F2B_MAN_DIR="${F2B_MAN_DIR:-/usr/local/share/man}"
-F2B_RS_STATE_DIR="${F2B_RS_STATE_DIR:-/usr/local/lib/fail2ban-rs}"
-F2B_RS_MARKER="$F2B_RS_STATE_DIR/installed"
-F2B_LOGROTATE="${F2B_LOGROTATE:-/etc/logrotate.d/fail2ban}"
-F2B_PROC_ROOT="${F2B_PROC_ROOT:-/proc}"
-FAIL2BAN_RS_NEEDS_INSTALL=0
-FAIL2BAN_RS_SWAPPED=0
-FAIL2BAN_RS_TARGET_NAME=""
-FAIL2BAN_RS_STAGE_DIR=""
-FAIL2BAN_RS_ARCHIVE=""
-FAIL2BAN_RS_INSTALLER=""
-FAIL2BAN_RS_STAGED_CLIENT=""
-FAIL2BAN_RS_ROLLBACK_DIR=""
-F2B_DEB=""
-F2B_REMOVE_STARTED=0
-F2B_LOGROTATE_CREATED=0
-F2B_ENABLE_CHANGED=0
-F2B_UNITS_CHANGED=0
-declare -A F2B_UNIT_ENABLED F2B_UNIT_ACTIVE
+RS_NEEDS_INSTALL=0
+RS_STAGE_DIR=""
+RS_STAGED_BIN=""
+RS_STAGED_UNIT=""
+RS_ROLLBACK_DIR=""
+RS_TOUCHED=0
+RS_PRE_ACTIVE=0
+RS_PRE_ENABLED=0
+RS_HAD_BIN=0
+RS_HAD_UNIT=0
+RS_HAD_DROPIN=0
+RS_HAD_CONFIG=0
 
-snapshot_fail2ban_units() {
-	local unit
-	for unit in fail2ban.socket fail2ban.service; do
-		F2B_UNIT_ENABLED[$unit]="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
-		if systemctl is-active --quiet "$unit"; then F2B_UNIT_ACTIVE[$unit]=1; else F2B_UNIT_ACTIVE[$unit]=0; fi
-	done
+rs_target_triple() {
+	case "$ARCH" in
+		amd64) printf 'x86_64-unknown-linux-musl' ;;
+		arm64) printf 'aarch64-unknown-linux-musl' ;;
+		*) die "不支持的架构：$ARCH" ;;
+	esac
 }
 
-restore_fail2ban_units() {
-	local unit state failed=0
-	for unit in fail2ban.socket fail2ban.service; do
-		state="${F2B_UNIT_ENABLED[$unit]}"
-		case "$state" in
-			enabled) systemctl reenable "$unit" || failed=1 ;;
-			enabled-runtime) systemctl disable "$unit" && systemctl enable --runtime "$unit" || failed=1 ;;
-			disabled) systemctl disable "$unit" || failed=1 ;;
-			masked|masked-runtime)
-				systemctl disable "$unit" 2>/dev/null || true
-				if [ "$state" = masked ]; then systemctl mask "$unit" || failed=1
-				else systemctl mask --runtime "$unit" || failed=1; fi ;;
-		esac
-		if [ "${F2B_UNIT_ACTIVE[$unit]}" = 1 ]; then
-			if [ "$unit" = fail2ban.service ] && systemctl is-active --quiet "$unit"; then
-				systemctl restart "$unit" || failed=1
-			else
-				systemctl start "$unit" || failed=1
-			fi
-		elif systemctl is-active --quiet "$unit"; then systemctl stop "$unit" || failed=1; fi
-	done
-	[ "$failed" = 0 ] || warn "警告：无法完整恢复 fail2ban 的 systemd 状态。"
-}
-
-fail2ban_rs_installed_matches() { # EXPECTED_NAME
-	local expected="$1" installed=""
-	[ -f "$F2B_RS_MARKER" ] && [ ! -e "$F2B_RS_STATE_DIR/installing" ] || return 1
-	IFS= read -r installed < "$F2B_RS_MARKER" || return 1
-	[ "$installed" = "$expected" ] || return 1
-	[ -x "$F2B_BIN_DIR/fail2ban-server" ] \
-		&& [ -x "$F2B_BIN_DIR/fail2ban-client" ] \
-		&& [ -x "$F2B_BIN_DIR/fail2ban-regex" ] \
-		&& [ -f "$F2B_UNIT_DIR/fail2ban.service" ] \
-		&& [ -f "$F2B_UNIT_DIR/fail2ban.socket" ] \
-		&& [ -f "$F2B_ETC/fail2ban.conf" ] \
-		&& [ -f "$F2B_ETC/jail.conf" ]
-}
-
-fail2ban_rs_managed_paths() {
-	printf '%s\n' \
-		"$F2B_BIN_DIR/fail2ban-server" \
-		"$F2B_BIN_DIR/fail2ban-client" \
-		"$F2B_BIN_DIR/fail2ban-regex" \
-		"$F2B_UNIT_DIR/fail2ban.service" \
-		"$F2B_UNIT_DIR/fail2ban.socket" \
-		"$F2B_RS_STATE_DIR/installed" \
-		"$F2B_RS_STATE_DIR/installing" \
-		"$F2B_RS_STATE_DIR/apache-fakegooglebot.sha256" \
-		"$F2B_RS_STATE_DIR/python.zip" \
-		"$F2B_MAN_DIR/man1/fail2ban.1" \
-		"$F2B_MAN_DIR/man1/fail2ban-server.1" \
-		"$F2B_MAN_DIR/man1/fail2ban-client.1" \
-		"$F2B_MAN_DIR/man1/fail2ban-regex.1" \
-		"$F2B_MAN_DIR/man5/jail.conf.5"
-}
-
-cleanup_fail2ban_rs_stage() {
-	local dir="${FAIL2BAN_RS_STAGE_DIR:-}" root=""
-	FAIL2BAN_RS_STAGE_DIR=""
-	FAIL2BAN_RS_ARCHIVE=""
-	FAIL2BAN_RS_INSTALLER=""
-	FAIL2BAN_RS_STAGED_CLIENT=""
+cleanup_rustsentinel_stage() {
+	local dir="${RS_STAGE_DIR:-}"
+	RS_STAGE_DIR=""
+	RS_STAGED_BIN=""
+	RS_STAGED_UNIT=""
 	[ -n "$dir" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
-	root="${FAIL2BAN_RS_TARGET_NAME:-}"
-	if [ -n "$root" ]; then
-		rm -f -- \
-			"$dir/$root.tar.gz" "$dir/$root.tar.gz.sha256" \
-			"$dir/probe/$root/install.sh" \
-			"$dir/probe/$root/bin/fail2ban-server" \
-			"$dir/probe/$root/bin/fail2ban-client" \
-			"$dir/probe/$root/bin/fail2ban-regex"
-		rmdir -- "$dir/probe/$root/bin" "$dir/probe/$root" "$dir/probe" 2>/dev/null || true
-	fi
-	rm -f -- "$dir/archive.tar.gz" "$dir/archive.tar.gz.sha256"
-	rmdir -- "$dir/probe" "$dir" 2>/dev/null || true
+	cleanup_temp_tree "$dir" || true
 }
 
-cleanup_fail2ban_rs_rollback() {
-	local dir="${FAIL2BAN_RS_ROLLBACK_DIR:-}" state idx path
-	FAIL2BAN_RS_ROLLBACK_DIR=""
-	[ -n "$dir" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
-	if [ -f "$dir/manifest" ]; then
-		while IFS=$'\t' read -r state idx path; do
-			[ "$state" = present ] && rm -f -- "$dir/$idx" || true
-		done < "$dir/manifest"
-		rm -f -- "$dir/manifest"
+stage_rustsentinel() {
+	local ver="" target="" name="" base_url="" archive="" sums="" expected="" actual="" pkg=""
+	RS_NEEDS_INSTALL=0
+	RS_STAGED_BIN=""
+	RS_STAGED_UNIT=""
+
+	if [ -n "${ABUSEGUARD_RUSTSENTINEL_BIN:-}" ]; then
+		[ -f "$ABUSEGUARD_RUSTSENTINEL_BIN" ] \
+			|| die "找不到 ABUSEGUARD_RUSTSENTINEL_BIN 指定的文件 '$ABUSEGUARD_RUSTSENTINEL_BIN'。"
+		RS_STAGE_DIR="$(mktemp -d)" || die "无法创建 RustSentinel 暂存目录。"
+		install -m 0755 "$ABUSEGUARD_RUSTSENTINEL_BIN" "$RS_STAGE_DIR/rustsentinel" \
+			|| die "无法暂存 ABUSEGUARD_RUSTSENTINEL_BIN。"
+		"$RS_STAGE_DIR/rustsentinel" --version >/dev/null 2>&1 \
+			|| die "ABUSEGUARD_RUSTSENTINEL_BIN 无法正常执行。"
+		RS_STAGED_BIN="$RS_STAGE_DIR/rustsentinel"
+		if [ -n "${ABUSEGUARD_RUSTSENTINEL_UNIT:-}" ] && [ -f "$ABUSEGUARD_RUSTSENTINEL_UNIT" ]; then
+			install -m 0644 "$ABUSEGUARD_RUSTSENTINEL_UNIT" "$RS_STAGE_DIR/rustsentinel.service"
+			RS_STAGED_UNIT="$RS_STAGE_DIR/rustsentinel.service"
+		fi
+		RS_NEEDS_INSTALL=1
+		log "已暂存本地 RustSentinel：$("$RS_STAGED_BIN" --version)"
+		return 0
 	fi
+
+	target="$(rs_target_triple)"
+	if [ -n "${ABUSEGUARD_RUSTSENTINEL_ARCHIVE:-}" ]; then
+		[ -f "$ABUSEGUARD_RUSTSENTINEL_ARCHIVE" ] \
+			|| die "找不到 ABUSEGUARD_RUSTSENTINEL_ARCHIVE 指定的文件 '$ABUSEGUARD_RUSTSENTINEL_ARCHIVE'。"
+		RS_STAGE_DIR="$(mktemp -d)" || die "无法创建 RustSentinel 暂存目录。"
+		archive="$RS_STAGE_DIR/$(basename "$ABUSEGUARD_RUSTSENTINEL_ARCHIVE")"
+		cp -- "$ABUSEGUARD_RUSTSENTINEL_ARCHIVE" "$archive" || die "无法暂存 RustSentinel 压缩包。"
+		if [ -f "$ABUSEGUARD_RUSTSENTINEL_ARCHIVE.sha256" ]; then
+			read -r expected _ < "$ABUSEGUARD_RUSTSENTINEL_ARCHIVE.sha256" || true
+		elif [ -f "$(dirname "$ABUSEGUARD_RUSTSENTINEL_ARCHIVE")/SHA256SUMS" ]; then
+			expected="$(awk -v f="$(basename "$archive")" '$2 == f { print $1; exit }' "$(dirname "$ABUSEGUARD_RUSTSENTINEL_ARCHIVE")/SHA256SUMS")"
+		else
+			die "找不到 RustSentinel 校验文件（.sha256 或 SHA256SUMS）。"
+		fi
+		[[ "$expected" =~ ^[[:xdigit:]]{64}$ ]] || die "RustSentinel 校验值格式无效。"
+		actual="$(sha256sum "$archive" | awk '{ print $1 }')"
+		[ "$expected" = "$actual" ] || die "RustSentinel 本地包校验失败（期望 $expected，实际 ${actual:-空}）。"
+		name="$(tar -tzf "$archive" | head -n 1 | cut -d/ -f1)"
+	else
+		if [ -n "${ABUSEGUARD_RUSTSENTINEL_VERSION:-}" ]; then
+			ver="$ABUSEGUARD_RUSTSENTINEL_VERSION"
+			[[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "无效的 ABUSEGUARD_RUSTSENTINEL_VERSION：'$ver'。"
+		else
+			ver="$(latest_rustsentinel_version)" || die "无法确定 RustSentinel 最新版本；请检查网络后重试。"
+		fi
+		if [ -x "$RS_BIN" ] && [ -f "$RS_UNIT" ] \
+			&& [ "$("$RS_BIN" --version 2>/dev/null || true)" = "rustsentinel $ver" ]; then
+			log "RustSentinel 已是最新（rustsentinel $ver）"
+			return 0
+		fi
+		name="rustsentinel-$ver-$target"
+		base_url="https://github.com/$RUSTSENTINEL_REPO/releases/download/v$ver"
+		RS_STAGE_DIR="$(mktemp -d)" || die "无法创建 RustSentinel 暂存目录。"
+		archive="$RS_STAGE_DIR/$name.tar.gz"
+		sums="$RS_STAGE_DIR/SHA256SUMS"
+		log "正在下载 RustSentinel v$ver（$target）..."
+		gh_fetch "$base_url/SHA256SUMS" "$sums" "$AG_CURL_SUMS" || die "RustSentinel SHA256SUMS 下载失败。"
+		gh_fetch "$base_url/$name.tar.gz" "$archive" "$AG_CURL_BIG" || die "RustSentinel 下载失败。"
+		expected="$(awk -v f="$name.tar.gz" '$2 == f { print $1; exit }' "$sums")"
+		[[ "$expected" =~ ^[[:xdigit:]]{64}$ ]] || die "SHA256SUMS 缺少 $name.tar.gz 的有效校验值。"
+		actual="$(sha256sum "$archive" | awk '{ print $1 }')"
+		[ "$expected" = "$actual" ] || die "RustSentinel 校验失败（期望 $expected，实际 ${actual:-空}）。"
+	fi
+
+	tar -xzf "$archive" -C "$RS_STAGE_DIR" "$name/rustsentinel" "$name/rustsentinel.service" \
+		|| die "RustSentinel 压缩包缺少必要文件。"
+	pkg="$RS_STAGE_DIR/$name"
+	chmod 0755 "$pkg/rustsentinel"
+	"$pkg/rustsentinel" --version >/dev/null 2>&1 \
+		|| die "RustSentinel 预检失败：二进制无法正常执行。"
+	RS_STAGED_BIN="$pkg/rustsentinel"
+	RS_STAGED_UNIT="$pkg/rustsentinel.service"
+	RS_NEEDS_INSTALL=1
+	log "已校验 RustSentinel：$("$RS_STAGED_BIN" --version)（sha256 ✓）"
+}
+
+write_rustsentinel_unit_fallback() {
+	cat > "$RS_UNIT" <<'UNIT'
+[Unit]
+Description=rustsentinel brute-force ban daemon (nftables)
+After=local-fs.target
+Wants=network-pre.target
+Before=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=simple
+User=rustsentinel
+Group=rustsentinel
+SupplementaryGroups=systemd-journal
+ExecStart=/usr/local/sbin/rustsentinel run -c /etc/rustsentinel/config.toml
+ExecReload=/usr/local/sbin/rustsentinel reload
+Restart=on-failure
+RestartSec=2s
+RuntimeDirectory=rustsentinel
+RuntimeDirectoryMode=0750
+StateDirectory=rustsentinel
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+	chmod 0644 "$RS_UNIT"
+}
+
+cleanup_rustsentinel_rollback() {
+	local dir="${RS_ROLLBACK_DIR:-}"
+	RS_ROLLBACK_DIR=""
+	[ -n "$dir" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
+	rm -f -- "$dir/bin" "$dir/unit" "$dir/dropin" "$dir/config"
 	rmdir -- "$dir" 2>/dev/null || true
 }
 
-verify_fail2ban_rs_archive() { # ARCHIVE CHECKSUM [EXPECTED_NAME]
-	local archive="$1" checksum="$2" expected="${3:-}" digest="" got="" members="" first_member="" root=""
-	[ -f "$archive" ] && [ -f "$checksum" ] || { warn "fail2ban-rs 压缩包或校验文件缺失。"; return 1; }
-	read -r digest _ < "$checksum" || true
-	[[ "$digest" =~ ^[[:xdigit:]]{64}$ ]] || { warn "fail2ban-rs 校验值格式无效。"; return 1; }
-	got="$(sha256sum "$archive" 2>/dev/null | awk '{print $1}')"
-	[ "$got" = "$digest" ] || { warn "fail2ban-rs 校验失败（期望 $digest，实际 ${got:-空}）。"; return 1; }
-	members="$(tar -tzf "$archive" 2>/dev/null)" || { warn "fail2ban-rs 压缩包无法读取。"; return 1; }
-	first_member="${members%%$'\n'*}"
-	root="${first_member%%/*}"
-	[[ "$root" =~ ^fail2ban-rs-[0-9]+\.[0-9]+\.[0-9]+-linux-(amd64|arm64)$ ]] \
-		|| { warn "fail2ban-rs 压缩包根目录异常：${root:-空}"; return 1; }
-	if [ -n "$expected" ] && [ "$root" != "$expected" ]; then
-		warn "fail2ban-rs 压缩包名称不匹配（期望 $expected，实际 $root）。"
-		return 1
+commit_rustsentinel() {
+	if ! id rustsentinel >/dev/null 2>&1; then
+		log "创建系统用户 'rustsentinel'"
+		useradd --system --no-create-home --shell /usr/sbin/nologin rustsentinel
 	fi
-	FAIL2BAN_RS_TARGET_NAME="$root"
-}
-
-stage_fail2ban_rs() {
-	local ver="" target_name="" url="" archive="" checksum="" bin=""
-	FAIL2BAN_RS_NEEDS_INSTALL=0
-	FAIL2BAN_RS_TARGET_NAME=""
-	if [ -n "${ABUSEGUARD_FAIL2BAN_ARCHIVE:-}" ]; then
-		[ -f "$ABUSEGUARD_FAIL2BAN_ARCHIVE" ] \
-			|| die "找不到 ABUSEGUARD_FAIL2BAN_ARCHIVE 指定的文件 '$ABUSEGUARD_FAIL2BAN_ARCHIVE'。"
-		[ -f "$ABUSEGUARD_FAIL2BAN_ARCHIVE.sha256" ] \
-			|| die "找不到 fail2ban-rs 校验文件 '$ABUSEGUARD_FAIL2BAN_ARCHIVE.sha256'。"
-		FAIL2BAN_RS_STAGE_DIR="$(mktemp -d)" || die "无法创建 fail2ban-rs 暂存目录。"
-		archive="$FAIL2BAN_RS_STAGE_DIR/archive.tar.gz"
-		checksum="$archive.sha256"
-		cp -- "$ABUSEGUARD_FAIL2BAN_ARCHIVE" "$archive" || die "无法暂存 fail2ban-rs 压缩包。"
-		cp -- "$ABUSEGUARD_FAIL2BAN_ARCHIVE.sha256" "$checksum" || die "无法暂存 fail2ban-rs 校验文件。"
-		verify_fail2ban_rs_archive "$archive" "$checksum" || die "fail2ban-rs 本地包校验失败。"
-		case "$FAIL2BAN_RS_TARGET_NAME" in
-			*-linux-"$ARCH") : ;;
-			*) die "fail2ban-rs 本地包架构不匹配：$FAIL2BAN_RS_TARGET_NAME（当前架构 $ARCH）。" ;;
-		esac
-		if fail2ban_rs_installed_matches "$FAIL2BAN_RS_TARGET_NAME"; then
-			log "fail2ban-rs 已是目标版本（$FAIL2BAN_RS_TARGET_NAME）"
-			cleanup_fail2ban_rs_stage
-			return 0
-		fi
-	else
-		if [ -n "${ABUSEGUARD_FAIL2BAN_VERSION:-}" ]; then
-			ver="$ABUSEGUARD_FAIL2BAN_VERSION"
-			[[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "无效的 ABUSEGUARD_FAIL2BAN_VERSION：'$ver'。"
-		else
-			ver="$(latest_fail2ban_rs_version)" || die "无法确定 fail2ban-rs 最新版本；请检查网络后重试。"
-		fi
-		target_name="fail2ban-rs-$ver-linux-$ARCH"
-		if fail2ban_rs_installed_matches "$target_name"; then
-			log "fail2ban-rs 已是最新（$target_name）"
-			return 0
-		fi
-		FAIL2BAN_RS_TARGET_NAME="$target_name"
-		FAIL2BAN_RS_STAGE_DIR="$(mktemp -d)" || die "无法创建 fail2ban-rs 暂存目录。"
-		archive="$FAIL2BAN_RS_STAGE_DIR/$target_name.tar.gz"
-		checksum="$archive.sha256"
-		url="https://github.com/$FAIL2BAN_RS_REPO/releases/download/v$ver/$target_name.tar.gz"
-		log "正在下载 fail2ban-rs v$ver（linux-$ARCH）..."
-		gh_fetch "$url" "$archive" "$AG_CURL_BIG" || die "fail2ban-rs 下载失败。"
-		gh_fetch "$url.sha256" "$checksum" "$AG_CURL_SUMS" || die "fail2ban-rs 校验文件下载失败。"
-		verify_fail2ban_rs_archive "$archive" "$checksum" "$target_name" || die "fail2ban-rs 校验失败。"
+	install -d -m 0755 "$RS_ETC" "$RS_DROPIN_DIR"
+	# Snapshot pre-existing binary, unit, drop-in, config, and service state
+	# before any mutation so a later policy-apply/proxy/readiness failure can
+	# restore the host cleanly (both on upgrade and on first-time install).
+	RS_PRE_ACTIVE=0
+	RS_PRE_ENABLED=0
+	RS_HAD_BIN=0
+	RS_HAD_UNIT=0
+	RS_HAD_DROPIN=0
+	RS_HAD_CONFIG=0
+	systemctl is-active --quiet rustsentinel.service 2>/dev/null && RS_PRE_ACTIVE=1 || true
+	systemctl is-enabled --quiet rustsentinel.service 2>/dev/null && RS_PRE_ENABLED=1 || true
+	RS_ROLLBACK_DIR="$(mktemp -d)" || die "无法创建 RustSentinel 回滚目录。"
+	if [ -e "$RS_BIN" ] || [ -L "$RS_BIN" ]; then
+		cp -a -- "$RS_BIN" "$RS_ROLLBACK_DIR/bin" || die "无法备份旧 RustSentinel 二进制。"
+		RS_HAD_BIN=1
 	fi
-	mkdir -p "$FAIL2BAN_RS_STAGE_DIR/probe" || die "无法创建 fail2ban-rs 预检目录。"
-	tar -xzf "$archive" -C "$FAIL2BAN_RS_STAGE_DIR/probe" \
-		"$FAIL2BAN_RS_TARGET_NAME/install.sh" \
-		"$FAIL2BAN_RS_TARGET_NAME/bin/fail2ban-server" \
-		"$FAIL2BAN_RS_TARGET_NAME/bin/fail2ban-client" \
-		"$FAIL2BAN_RS_TARGET_NAME/bin/fail2ban-regex" \
-		|| die "fail2ban-rs 压缩包缺少必要文件。"
-	for bin in fail2ban-server fail2ban-client fail2ban-regex; do
-		"$FAIL2BAN_RS_STAGE_DIR/probe/$FAIL2BAN_RS_TARGET_NAME/bin/$bin" --version >/dev/null 2>&1 \
-			|| die "fail2ban-rs 预检失败：$bin 无法正常执行。"
-	done
-	FAIL2BAN_RS_ARCHIVE="$archive"
-	FAIL2BAN_RS_INSTALLER="$FAIL2BAN_RS_STAGE_DIR/probe/$FAIL2BAN_RS_TARGET_NAME/install.sh"
-	FAIL2BAN_RS_STAGED_CLIENT="$FAIL2BAN_RS_STAGE_DIR/probe/$FAIL2BAN_RS_TARGET_NAME/bin/fail2ban-client"
-	FAIL2BAN_RS_NEEDS_INSTALL=1
-	log "已校验 fail2ban-rs：$FAIL2BAN_RS_TARGET_NAME（sha256 ✓）"
-}
-
-backup_fail2ban_rs_install() {
-	local path idx=0
-	if [ ! -f "$F2B_RS_MARKER" ] && [ ! -f "$F2B_RS_STATE_DIR/installing" ] && [ ! -f "$F2B_RS_STATE_DIR/python.zip" ]; then
-		while IFS= read -r path; do
-			{ [ ! -e "$path" ] && [ ! -L "$path" ]; } || die "已有非受管文件 $path，无法安全接管。"
-		done < <(fail2ban_rs_managed_paths)
+	if [ -e "$RS_UNIT" ] || [ -L "$RS_UNIT" ]; then
+		cp -a -- "$RS_UNIT" "$RS_ROLLBACK_DIR/unit" || die "无法备份旧 RustSentinel 单元。"
+		RS_HAD_UNIT=1
 	fi
-	FAIL2BAN_RS_ROLLBACK_DIR="$(mktemp -d)" || die "无法创建 fail2ban-rs 回滚目录。"
-	: > "$FAIL2BAN_RS_ROLLBACK_DIR/manifest"
-	while IFS= read -r path; do
-		idx=$((idx + 1))
-		if [ -e "$path" ] || [ -L "$path" ]; then
-			cp -a -- "$path" "$FAIL2BAN_RS_ROLLBACK_DIR/$idx" || die "无法备份 $path。"
-			printf 'present\t%s\t%s\n' "$idx" "$path" >> "$FAIL2BAN_RS_ROLLBACK_DIR/manifest"
-		else
-			printf 'absent\t%s\t%s\n' "$idx" "$path" >> "$FAIL2BAN_RS_ROLLBACK_DIR/manifest"
-		fi
-	done < <(fail2ban_rs_managed_paths; printf '%s\n' "$F2B_ETC/filter.d/ignorecommands/apache-fakegooglebot")
-}
-
-restore_fail2ban_rs_install() {
-	local state idx path failed=0
-	[ "${FAIL2BAN_RS_SWAPPED:-0}" = 1 ] || return 0
-	if [ -n "${FAIL2BAN_RS_ROLLBACK_DIR:-}" ] \
-		&& [ -f "$FAIL2BAN_RS_ROLLBACK_DIR/manifest" ]; then
-		systemctl stop fail2ban.socket >/dev/null 2>&1 || true
-		systemctl stop fail2ban.service >/dev/null 2>&1 || true
-		while IFS=$'\t' read -r state idx path; do
-			case "$state" in
-				present)
-					mkdir -p "$(dirname "$path")" 2>/dev/null || failed=1
-					cp -aT --remove-destination -- "$FAIL2BAN_RS_ROLLBACK_DIR/$idx" "$path" || failed=1 ;;
-				absent) rm -f -- "$path" || failed=1 ;;
-			esac
-		done < "$FAIL2BAN_RS_ROLLBACK_DIR/manifest"
-		if [ "$failed" != 0 ]; then
-			warn "无法完整恢复旧版 fail2ban-rs，已保留备份 $FAIL2BAN_RS_ROLLBACK_DIR。"
-			FAIL2BAN_RS_ROLLBACK_DIR=""
-		fi
-		hash -r
-		systemctl daemon-reload >/dev/null 2>&1 || true
+	if [ -e "$RS_DROPIN" ] || [ -L "$RS_DROPIN" ]; then
+		cp -a -- "$RS_DROPIN" "$RS_ROLLBACK_DIR/dropin" || die "无法备份旧 RustSentinel drop-in。"
+		RS_HAD_DROPIN=1
 	fi
-}
-
-unmask_fail2ban_service() {
-	if [ -L "$POLICY_UNIT_DIR/fail2ban.service" ] \
-		&& [ "$(readlink -f "$POLICY_UNIT_DIR/fail2ban.service" 2>/dev/null || true)" = /dev/null ]; then
-		rm -f -- "$POLICY_UNIT_DIR/fail2ban.service"
+	if [ -e "$RS_CONFIG" ] || [ -L "$RS_CONFIG" ]; then
+		cp -a -- "$RS_CONFIG" "$RS_ROLLBACK_DIR/config" || die "无法备份旧 RustSentinel 配置。"
+		RS_HAD_CONFIG=1
 	fi
-}
+	RS_TOUCHED=1
 
-ensure_fail2ban_logrotate() {
-	[ ! -e "$F2B_LOGROTATE" ] && [ ! -L "$F2B_LOGROTATE" ] || return 0
-	install -d -m 0755 "$(dirname "$F2B_LOGROTATE")" || die "无法创建 logrotate 配置目录。"
-	F2B_LOGROTATE_CREATED=1
-	cat > "$F2B_LOGROTATE" <<EOF || die "无法写入 $F2B_LOGROTATE。"
-/var/log/fail2ban.log {
-	weekly
-	rotate 4
-	compress
-	delaycompress
-	missingok
-	notifempty
-	postrotate
-		$F2B_BIN_DIR/fail2ban-client flushlogs 1>/dev/null || true
-	endscript
-	create 640 root adm
-}
-EOF
-	chmod 0644 "$F2B_LOGROTATE"
-	log "已创建 fail2ban 日志轮转规则（$F2B_LOGROTATE）"
-}
-
-verify_fail2ban_rs_daemon() {
-	local expected="" pid="" exe="" unit_text=""
-	expected="$(readlink -f "$F2B_BIN_DIR/fail2ban-server" 2>/dev/null || printf '%s' "$F2B_BIN_DIR/fail2ban-server")"
-	pid="$(systemctl show -p MainPID --value fail2ban.service 2>/dev/null || true)"
-	[[ "$pid" =~ ^[1-9][0-9]*$ ]] \
-		|| die "无法确认 fail2ban.service 的主进程 PID（得到：'${pid:-空}'）；安装未完成。"
-	exe="$(readlink -f "$F2B_PROC_ROOT/$pid/exe" 2>/dev/null || true)"
-	if [ "$exe" != "$expected" ]; then
-		die "fail2ban.service 当前运行的不是 fail2ban-rs（MainPID=$pid -> ${exe:-未知}，期望 $expected）。请检查 systemctl cat fail2ban.service 中的自定义 unit 或 drop-in 覆盖；安装已中止并将回滚。"
-	fi
-	unit_text="$(systemctl cat --no-pager fail2ban.service)" || die "无法读取 fail2ban.service 及其 drop-in。"
-	if awk '!/^[[:space:]]*[#;]/ && index($0, "/usr/bin/fail2ban-") { found=1 } END { exit !found }' <<< "$unit_text"; then
-		die "fail2ban.service 或其 drop-in 仍引用 /usr/bin/fail2ban-*；请更新覆盖配置后重试。"
-	fi
-}
-
-commit_fail2ban_rs() {
-	local sock_active=0 svc_active=0
-	[ "$FAIL2BAN_RS_NEEDS_INSTALL" = 1 ] && [ "$FAIL2BAN_RS_SWAPPED" = 0 ] || return 0
-	backup_fail2ban_rs_install
-	snapshot_fail2ban_units
-	F2B_UNITS_CHANGED=1
-	systemctl is-active --quiet fail2ban.socket 2>/dev/null && sock_active=1 || true
-	systemctl is-active --quiet fail2ban.service 2>/dev/null && svc_active=1 || true
-	if [ "$sock_active" = 1 ] || [ "$svc_active" = 1 ]; then
-		log "正在停止当前 fail2ban 以切换至 $FAIL2BAN_RS_TARGET_NAME（现有封禁将在重启后从数据库恢复）..."
-		# Stop only units that are actually active (Debian packages ship no
-		# fail2ban.socket; stopping a missing unit alongside the service exits
-		# nonzero after stopping the service). Set the flag before stopping so
-		# an interrupted stop still triggers recovery on exit.
-		if [ "$sock_active" = 1 ]; then
-			FAIL2BAN_SOCKET_STOPPED=1
-			systemctl stop fail2ban.socket \
-				|| die "无法停止现有 fail2ban.socket，安装已中止。"
-		fi
-		if [ "$svc_active" = 1 ]; then
-			FAIL2BAN_STOPPED=1
-			systemctl stop fail2ban.service \
-				|| die "无法停止现有 fail2ban.service，安装已中止。"
+	if [ "$RS_NEEDS_INSTALL" = 1 ]; then
+		# Existing kernel bans stay enforced in nftables while rustsentinel restarts.
+		systemctl stop rustsentinel.service >/dev/null 2>&1 || true
+		install -D -m 0755 "$RS_STAGED_BIN" "$RS_BIN" || die "无法安装 RustSentinel 二进制。"
+		if [ -n "$RS_STAGED_UNIT" ] && [ -f "$RS_STAGED_UNIT" ]; then
+			install -D -m 0644 "$RS_STAGED_UNIT" "$RS_UNIT" || die "无法安装 RustSentinel 单元。"
+		elif [ ! -f "$RS_UNIT" ]; then
+			write_rustsentinel_unit_fallback
 		fi
 	fi
-	# A release installer can fail after replacing only some of its files.
-	FAIL2BAN_RS_SWAPPED=1
-	log "正在安装 $FAIL2BAN_RS_TARGET_NAME ..."
-	bash "$FAIL2BAN_RS_INSTALLER" "$FAIL2BAN_RS_ARCHIVE" >/dev/null \
-		|| die "安装 fail2ban-rs 失败。"
+	# Grant read-only log access via abuseguard (Caddy 0640) and adm (Nginx/auth.log 0640),
+	# never the caddy group which owns /etc/caddy/.env.
+	cat > "$RS_DROPIN" <<'DROPIN'
+[Service]
+SupplementaryGroups=abuseguard adm
+DROPIN
+	chmod 0644 "$RS_DROPIN"
 	hash -r
 }
 
-stage_distro_fail2ban_pkg() {
-	local version arch dir file
-	version="$(dpkg-query -W -f='${Version}' fail2ban)" || return 1
-	arch="$(dpkg-query -W -f='${Architecture}' fail2ban)" || return 1
-	dir="$(mktemp -d)" || return 1
-	for file in /var/cache/apt/archives/fail2ban_*.deb; do
-		[ -f "$file" ] || continue
-		if [ "$(dpkg-deb -W --showformat='${Package} ${Version} ${Architecture}' "$file")" = "fail2ban $version $arch" ]; then
-			cp -- "$file" "$dir/previous.deb" && F2B_DEB="$dir/previous.deb" && return 0
-		fi
-	done
-	if (cd "$dir" && apt-get download "fail2ban=$version" >/dev/null); then
-		for file in "$dir"/fail2ban_*.deb; do
-			if [ -f "$file" ] && [ "$(dpkg-deb -W --showformat='${Package} ${Version} ${Architecture}' "$file")" = "fail2ban $version $arch" ]; then
-				F2B_DEB="$file"
-				return 0
-			fi
-		done
+restore_rustsentinel_backup() {
+	[ "${RS_TOUCHED:-0}" = 1 ] || return 0
+	RS_TOUCHED=0
+	local dir="${RS_ROLLBACK_DIR:-}"
+	systemctl stop rustsentinel.service >/dev/null 2>&1 || true
+	if [ "${RS_HAD_BIN:-0}" = 1 ] && [ -n "$dir" ] && { [ -e "$dir/bin" ] || [ -L "$dir/bin" ]; }; then
+		mv -f -- "$dir/bin" "$RS_BIN" || warn "无法恢复旧 RustSentinel 二进制。"
+	elif [ "${RS_HAD_BIN:-0}" = 0 ]; then
+		rm -f -- "$RS_BIN" || warn "无法清理新安装的 RustSentinel 二进制。"
 	fi
-	for file in "$dir"/*.deb; do [ ! -f "$file" ] || rm -f -- "$file"; done
-	rmdir -- "$dir" 2>/dev/null || true
-	return 1
+	if [ "${RS_HAD_UNIT:-0}" = 1 ] && [ -n "$dir" ] && { [ -e "$dir/unit" ] || [ -L "$dir/unit" ]; }; then
+		mv -f -- "$dir/unit" "$RS_UNIT" || warn "无法恢复旧 RustSentinel 单元。"
+	elif [ "${RS_HAD_UNIT:-0}" = 0 ]; then
+		systemctl disable rustsentinel.service >/dev/null 2>&1 || true
+		rm -f -- "$RS_UNIT" || warn "无法清理新安装的 RustSentinel 单元。"
+	fi
+	if [ "${RS_HAD_DROPIN:-0}" = 1 ] && [ -n "$dir" ] && { [ -e "$dir/dropin" ] || [ -L "$dir/dropin" ]; }; then
+		mv -f -- "$dir/dropin" "$RS_DROPIN" || warn "无法恢复旧 RustSentinel drop-in。"
+	elif [ "${RS_HAD_DROPIN:-0}" = 0 ]; then
+		rm -f -- "$RS_DROPIN" || warn "无法清理新安装的 RustSentinel drop-in。"
+		rmdir -- "$RS_DROPIN_DIR" 2>/dev/null || true
+	fi
+	if [ "${RS_HAD_CONFIG:-0}" = 1 ] && [ -n "$dir" ] && { [ -e "$dir/config" ] || [ -L "$dir/config" ]; }; then
+		mv -f -- "$dir/config" "$RS_CONFIG" || warn "无法恢复旧 RustSentinel 配置。"
+	elif [ "${RS_HAD_CONFIG:-0}" = 0 ]; then
+		rm -f -- "$RS_CONFIG" || warn "无法清理新生成的 RustSentinel 配置。"
+	fi
+	systemctl daemon-reload >/dev/null 2>&1 || true
+	if [ "${RS_PRE_ENABLED:-0}" = 1 ]; then
+		systemctl enable rustsentinel.service >/dev/null 2>&1 || true
+	elif [ "${RS_HAD_UNIT:-0}" = 1 ]; then
+		systemctl disable rustsentinel.service >/dev/null 2>&1 || true
+	fi
+	if [ "${RS_PRE_ACTIVE:-0}" = 1 ]; then
+		systemctl restart rustsentinel.service >/dev/null 2>&1 || true
+	elif [ "${RS_HAD_BIN:-0}" = 0 ]; then
+		nft delete table inet rustsentinel >/dev/null 2>&1 || true
+	fi
+	cleanup_rustsentinel_rollback
 }
 
-finish_distro_backup() {
-	[ -n "${F2B_DEB:-}" ] || return 0
-	if [ "$F2B_REMOVE_STARTED" = 1 ] && [ "$INSTALL_COMPLETE" != 1 ]; then
-		if ! dpkg --force-confold -i "$F2B_DEB"; then
-			warn "旧 fail2ban 软件包恢复失败，已保留回滚包 $F2B_DEB。"
+verify_rustsentinel_ready() {
+	local attempt status_json=""
+	"$RS_BIN" check -c "$RS_CONFIG" >/dev/null \
+		|| die "RustSentinel 配置校验失败（$RS_CONFIG）；安装未完成。"
+	systemctl enable rustsentinel.service >/dev/null 2>&1 \
+		|| die "无法启用 rustsentinel.service。"
+	systemctl restart rustsentinel.service \
+		|| die "rustsentinel.service 启动失败（查看：journalctl -u rustsentinel）。"
+	for attempt in {1..25}; do
+		status_json="$("$RS_BIN" --socket "$RS_SOCKET" status --json 2>/dev/null || true)"
+		if [ -n "$status_json" ] && jq -e '.daemon == "running" and .state == "ok" and (.jails | has("sshd") and has("web"))' <<< "$status_json" >/dev/null 2>&1; then
 			return 0
 		fi
-		systemctl daemon-reload || warn "安装旧软件包后 systemd 重载失败。"
-	fi
-	rm -f -- "$F2B_DEB"
-	rmdir -- "$(dirname "$F2B_DEB")" 2>/dev/null || true
-	F2B_DEB=""
+		sleep 0.2
+	done
+	die "rustsentinel.service 未在预期时间内就绪（查看：journalctl -u rustsentinel）；安装未完成。"
 }
 
-remove_distro_fail2ban_pkg() {
-	pkg_installed fail2ban || return 0
-	local plan
-	plan="$(LC_ALL=C apt-get -s --no-auto-remove remove fail2ban)" || die "无法预检 fail2ban 软件包移除计划。"
-	if ! awk '$1 == "Remv" && $2 == "fail2ban" { target=1 } $1 == "Remv" && $2 != "fail2ban" { other=1 } END { exit !(target && !other) }' <<< "$plan"; then
-		warn "软件包移除计划涉及其他包或未包含 fail2ban，保留发行版软件包。"
-		return 0
-	fi
-	if ! stage_distro_fail2ban_pkg; then
-		warn "无法取得已安装版本的 fail2ban 回滚包，保留发行版软件包。"
-		return 0
-	fi
-	log "正在移除旧版 fail2ban 软件包，保留配置和数据库。"
-	F2B_REMOVE_STARTED=1
-	apt-get remove --no-auto-remove -y -qq fail2ban >/dev/null || die "移除旧版 fail2ban 失败，正在回滚。"
-	unmask_fail2ban_service
-	hash -r
-	systemctl daemon-reload
-	systemctl disable --now fail2ban.socket >/dev/null 2>&1 || true
-	systemctl reenable fail2ban.service >/dev/null 2>&1 || systemctl enable fail2ban.service >/dev/null 2>&1 || true
-	systemctl restart fail2ban.service || die "移除旧版 fail2ban 软件包后，fail2ban-rs 未能重新启动（查看：journalctl -u fail2ban）"
-	verify_fail2ban_jails running
-	verify_fail2ban_rs_daemon
-}
+# Remove obsolete AbuseIPDB reporting and fail2ban integration artifacts from
+# previous AbuseGuard releases so upgrades leave no retired units or configs.
+cleanup_legacy_artifacts() {
+	local unit f
+	for unit in caddy-abuseguard-report.timer caddy-abuseguard-report.service; do
+		systemctl disable --now "$unit" >/dev/null 2>&1 || true
+		rm -f -- "/etc/systemd/system/$unit"
+	done
+	rm -f -- "$CONF_DIR/abuseipdb-report.key"
+	for f in queue.jsonl queue.processing.jsonl .dedupe.json .daily-usage.json \
+		.report-checkpoint.json .queue.lock .report.lock; do
+		rm -f -- "$STATE_DIR/reports/$f"
+	done
+	rmdir -- "$STATE_DIR/reports" 2>/dev/null || true
 
-# Snapshot every fail2ban asset this installer overwrites, so a failure can
-# restore the old engine+config and resume detection instead of leaving
-# protection paused until the operator reruns the installer.
-backup_f2b_assets() {
-	local src rel
-	F2B_ROLLBACK_DIR="$(mktemp -d)" || die "无法创建 fail2ban 回滚目录。"
-	mkdir -p "$F2B_ROLLBACK_DIR/filter.d" "$F2B_ROLLBACK_DIR/action.d" "$F2B_ROLLBACK_DIR/jail.d" \
-		|| die "无法创建 fail2ban 回滚目录。"
-	: > "$F2B_ROLLBACK_DIR/manifest"
-	for src in "$SRC_DIR"/assets/fail2ban/filter.d/*.conf; do
-		rel="filter.d/$(basename "$src")"
-		if [ -e "$F2B_ETC/$rel" ]; then
-			cp -a -- "$F2B_ETC/$rel" "$F2B_ROLLBACK_DIR/$rel" || die "无法备份 $F2B_ETC/$rel。"
-			printf 'present %s\n' "$rel" >> "$F2B_ROLLBACK_DIR/manifest"
-		else
-			printf 'absent %s\n' "$rel" >> "$F2B_ROLLBACK_DIR/manifest"
+	local removed_f2b=0
+	for f in \
+		/etc/fail2ban/jail.d/caddy-abuseguard.local \
+		/etc/fail2ban/jail.d/zz-caddy-abuseguard-report.local \
+		/etc/fail2ban/jail.d/zzz-caddy-abuseguard-policy.local \
+		/etc/fail2ban/filter.d/caddy-abuseguard-any.conf \
+		/etc/fail2ban/filter.d/caddy-abuseguard-probe-h1.conf \
+		/etc/fail2ban/filter.d/caddy-abuseguard-probe-h2.conf \
+		/etc/fail2ban/action.d/caddy-abuseguard-queue.conf \
+		/etc/fail2ban/action.d/caddy-abuseguard-drop.conf; do
+		if [ -e "$f" ] || [ -L "$f" ]; then
+			rm -f -- "$f"
+			removed_f2b=1
 		fi
 	done
-	for src in "$SRC_DIR"/assets/fail2ban/action.d/*.conf; do
-		rel="action.d/$(basename "$src")"
-		if [ -e "$F2B_ETC/$rel" ]; then
-			cp -a -- "$F2B_ETC/$rel" "$F2B_ROLLBACK_DIR/$rel" || die "无法备份 $F2B_ETC/$rel。"
-			printf 'present %s\n' "$rel" >> "$F2B_ROLLBACK_DIR/manifest"
-		else
-			printf 'absent %s\n' "$rel" >> "$F2B_ROLLBACK_DIR/manifest"
-		fi
-	done
-	for rel in jail.d/caddy-abuseguard.local jail.d/zz-caddy-abuseguard-report.local \
-		jail.d/zzz-caddy-abuseguard-policy.local; do
-		if [ -e "$F2B_ETC/$rel" ]; then
-			cp -a -- "$F2B_ETC/$rel" "$F2B_ROLLBACK_DIR/$rel" || die "无法备份 $F2B_ETC/$rel。"
-			printf 'present %s\n' "$rel" >> "$F2B_ROLLBACK_DIR/manifest"
-		else
-			printf 'absent %s\n' "$rel" >> "$F2B_ROLLBACK_DIR/manifest"
-		fi
-	done
-}
-
-restore_f2b_assets() {
-	local state rel failed=0
-	[ -n "$F2B_ROLLBACK_DIR" ] && [ -f "$F2B_ROLLBACK_DIR/manifest" ] || return 0
-	while IFS=' ' read -r state rel; do
-		case "$state" in
-			present) cp -a -- "$F2B_ROLLBACK_DIR/$rel" "$F2B_ETC/$rel" || failed=1 ;;
-			absent) rm -f -- "$F2B_ETC/$rel" ;;
-		esac
-	done < "$F2B_ROLLBACK_DIR/manifest"
-	[ "$failed" = 0 ] || warn "警告：无法完整恢复原 fail2ban 配置，请检查 /etc/fail2ban。"
-}
-
-pause_fail2ban_for_upgrade() {
-	local jail failed=0
-	fail2ban-client ping >/dev/null 2>&1 || return 0
-	for jail in $PAUSE_JAILS; do
-		fail2ban-client status "$jail" >/dev/null 2>&1 || continue
-		if fail2ban-client set "$jail" idle on >/dev/null 2>&1; then
-			PAUSED_JAILS_DONE="$PAUSED_JAILS_DONE $jail"
-			log "已暂停 $jail 检测（现有封禁保持生效）"
-		else
-			warn "无法暂停 $jail 检测"
-			failed=1
-			break
-		fi
-	done
-	if [ "$failed" = 1 ]; then
-		log "idle 暂停失败，回退为停止 fail2ban（封禁规则短暂下掉，重启时由数据库恢复）"
-		systemctl stop fail2ban \
-			|| die "无法暂停或停止 fail2ban，安装已中止。"
-		FAIL2BAN_STOPPED=1
-	else
-		FAIL2BAN_PAUSED=1
+	if [ -f /usr/local/lib/fail2ban-rs/installed ]; then
+		systemctl disable --now fail2ban.socket fail2ban.service >/dev/null 2>&1 || true
+		nft delete table inet f2b-table >/dev/null 2>&1 || true
+		log "已停用旧版 fail2ban-rs 并清理 AbuseGuard 遗留配置"
+	elif [ "$removed_f2b" = 1 ] && systemctl is-active --quiet fail2ban.service 2>/dev/null; then
+		systemctl reload fail2ban.service >/dev/null 2>&1 || systemctl restart fail2ban.service >/dev/null 2>&1 || true
+		log "已清理旧版 AbuseGuard fail2ban 配置并重载系统 fail2ban"
 	fi
-}
-
-# The engine is still the old one on this path, so the old detection can resume.
-resume_fail2ban_after_failure() {
-	local jail
-	for jail in $PAUSED_JAILS_DONE; do
-		fail2ban-client set "$jail" idle off >/dev/null 2>&1 || true
-	done
-	if [ "$FAIL2BAN_PAUSED" = 1 ]; then
-		warn "安装失败：已恢复旧 fail2ban 检测（旧引擎仍在使用）。"
-	elif [ "$FAIL2BAN_STOPPED" = 1 ] || [ "${FAIL2BAN_SOCKET_STOPPED:-0}" = 1 ]; then
-		if [ "${FAIL2BAN_SOCKET_STOPPED:-0}" = 1 ]; then
-			systemctl start fail2ban.socket >/dev/null 2>&1 || warn "警告：无法重新启动 fail2ban.socket。"
-		fi
-		if [ "$FAIL2BAN_STOPPED" = 1 ]; then
-			systemctl start fail2ban.service >/dev/null 2>&1 || warn "警告：无法重新启动 fail2ban。"
-		fi
-		warn "安装失败：已恢复旧 fail2ban（旧引擎与旧配置仍在使用）。"
-	elif [ -n "$PAUSED_JAILS_DONE" ]; then
-		warn "安装失败：已恢复此前暂停的 fail2ban 检测（旧引擎仍在使用）。"
-	fi
+	systemctl daemon-reload >/dev/null 2>&1 || true
 }
 
 # Keep the previous engine beside the installed one until the new policy is
@@ -1019,33 +825,17 @@ on_install_exit() {
 	if [ "$INSTALL_COMPLETE" = 1 ]; then
 		[ -z "${PANEL_WORKDIR:-}" ] || discard_panel_stage
 		[ -z "$ENGINE_BACKUP" ] || rm -f -- "$ENGINE_BACKUP"
+		if declare -F cleanup_rustsentinel_rollback >/dev/null 2>&1; then cleanup_rustsentinel_rollback; fi
 		[ -z "${UNIT_ROLLBACK_DIR:-}" ] || rm -rf -- "$UNIT_ROLLBACK_DIR"
-		[ -z "$F2B_ROLLBACK_DIR" ] || rm -rf -- "$F2B_ROLLBACK_DIR"
-		if declare -F cleanup_fail2ban_rs_stage >/dev/null 2>&1; then cleanup_fail2ban_rs_stage; fi
-		if declare -F cleanup_fail2ban_rs_rollback >/dev/null 2>&1; then cleanup_fail2ban_rs_rollback; fi
+		if declare -F cleanup_rustsentinel_stage >/dev/null 2>&1; then cleanup_rustsentinel_stage; fi
 		return 0
 	fi
 	if [ "$ENGINE_SWAPPED" = 0 ]; then
-		# Remove newly enabled links while the unit file still exists.
-		if [ "${F2B_ENABLE_CHANGED:-0}" = 1 ]; then systemctl disable fail2ban.service >/dev/null 2>&1 || true; fi
-		if [ "${F2B_LOGROTATE_CREATED:-0}" = 1 ]; then rm -f -- "$F2B_LOGROTATE"; fi
-		if [ "${FAIL2BAN_RS_SWAPPED:-0}" = 1 ] && declare -F restore_fail2ban_rs_install >/dev/null 2>&1; then
-			restore_fail2ban_rs_install
-		fi
-		restore_f2b_assets
-		if [ "${F2B_UNITS_CHANGED:-0}" = 1 ]; then
-			finish_distro_backup
-			restore_fail2ban_units
-		else
-			resume_fail2ban_after_failure
-		fi
 		[ -z "$ENGINE_BACKUP" ] || rm -f -- "$ENGINE_BACKUP"
 		[ -z "${UNIT_ROLLBACK_DIR:-}" ] || rm -rf -- "$UNIT_ROLLBACK_DIR"
 	elif [ -n "$ENGINE_BACKUP" ] \
 		&& { [ "${PANEL_SWAPPED:-0}" = 0 ] || restore_panel_backup; } \
 		&& restore_engine_backup; then
-		# Restore the old units only after their engine is back: the new units
-		# run policy-apply, which the old engine does not implement.
 		if [ -n "${UNIT_ROLLBACK_DIR:-}" ] && [ -s "$UNIT_ROLLBACK_DIR/manifest" ]; then
 			local state unit
 			while IFS=' ' read -r state unit; do
@@ -1060,54 +850,16 @@ on_install_exit() {
 			done < "$UNIT_ROLLBACK_DIR/manifest"
 			systemctl daemon-reload >/dev/null 2>&1 || warn "警告：systemd 未能重新加载恢复后的策略单元。"
 		fi
-		if [ "${F2B_ENABLE_CHANGED:-0}" = 1 ]; then systemctl disable fail2ban.service >/dev/null 2>&1 || true; fi
-		if [ "${F2B_LOGROTATE_CREATED:-0}" = 1 ]; then rm -f -- "$F2B_LOGROTATE"; fi
-		if [ "${FAIL2BAN_RS_SWAPPED:-0}" = 1 ] && declare -F restore_fail2ban_rs_install >/dev/null 2>&1; then
-			restore_fail2ban_rs_install
-		fi
-		# Restore the old config only after its engine is back, keeping the
-		# engine and its fail2ban config a compatible pair.
-		restore_f2b_assets
-		if [ "${F2B_UNITS_CHANGED:-0}" = 1 ]; then
-			finish_distro_backup
-			restore_fail2ban_units
-		else
-			systemctl restart fail2ban || warn "旧配置已恢复，但 fail2ban 重启失败。"
-		fi
-	elif [ -z "$ENGINE_BACKUP" ] && [ "${F2B_UNITS_CHANGED:-0}" = 1 ]; then
-		# First-time AbuseGuard install: no previous engine/panel to conflict
-		# with, so roll back fail2ban-rs and our fail2ban assets cleanly.
 		[ -z "${UNIT_ROLLBACK_DIR:-}" ] || rm -rf -- "$UNIT_ROLLBACK_DIR"
-		if [ "${F2B_ENABLE_CHANGED:-0}" = 1 ]; then systemctl disable fail2ban.service >/dev/null 2>&1 || true; fi
-		if [ "${F2B_LOGROTATE_CREATED:-0}" = 1 ]; then rm -f -- "$F2B_LOGROTATE"; fi
-		if declare -F restore_fail2ban_rs_install >/dev/null 2>&1; then
-			restore_fail2ban_rs_install
-		fi
-		restore_f2b_assets
-		finish_distro_backup
-		restore_fail2ban_units
-		warn "安装未完成：已尝试恢复 fail2ban 软件包、配置与 systemd 状态。"
-	else
-		# No previous engine, or the old panel/engine could not be restored.
-		# Keep the new engine rather than pair a new panel with the old one.
-		if [ -n "${F2B_DEB:-}" ]; then finish_distro_backup; fi
-		[ -z "$ENGINE_BACKUP" ] || warn "警告：旧引擎备份仍保留在 $ENGINE_BACKUP。"
-		[ -z "${UNIT_ROLLBACK_DIR:-}" ] || rm -rf -- "$UNIT_ROLLBACK_DIR"
-		if systemctl restart fail2ban >/dev/null 2>&1; then
-			warn "安装未完成：已保留新 fail2ban 配置并恢复检测；修复问题后请重新运行安装器。"
-		else
-			warn "安装未完成：已保留新 fail2ban 配置，但 fail2ban 未能启动；请检查 journalctl -u fail2ban。"
-		fi
 	fi
+	if declare -F restore_rustsentinel_backup >/dev/null 2>&1; then restore_rustsentinel_backup; fi
 	if [ -n "${PANEL_WORKDIR:-}" ] && { [ "${PANEL_SWAPPED:-0}" = 0 ] || {
 		[ ! -e "$PANEL_WORKDIR/previous" ] && [ ! -L "$PANEL_WORKDIR/previous" ];
 	}; }; then
 		discard_panel_stage
 	fi
-	[ -z "$F2B_ROLLBACK_DIR" ] || rm -rf -- "$F2B_ROLLBACK_DIR"
-	[ -z "${UNIT_ROLLBACK_DIR:-}" ] || rm -rf -- "$UNIT_ROLLBACK_DIR"
-	if declare -F cleanup_fail2ban_rs_stage >/dev/null 2>&1; then cleanup_fail2ban_rs_stage; fi
-	if declare -F cleanup_fail2ban_rs_rollback >/dev/null 2>&1; then cleanup_fail2ban_rs_rollback; fi
+	if declare -F cleanup_rustsentinel_rollback >/dev/null 2>&1; then cleanup_rustsentinel_rollback; fi
+	if declare -F cleanup_rustsentinel_stage >/dev/null 2>&1; then cleanup_rustsentinel_stage; fi
 }
 
 validate_caddyfile() {
@@ -1162,9 +914,10 @@ if [ "${ABUSEGUARD_LIB_ONLY:-}" = 1 ] && [ "${BASH_SOURCE[0]}" != "$0" ]; then
 fi
 parse_install_args "$@"
 [ "$(id -u)" = "0" ] || die "请以 root 运行（sudo）。"
+RS_BIN_DIR="$(dirname -- "$RS_BIN")"
 case ":$PATH:" in
-	:"$F2B_BIN_DIR":*) ;;
-	*) PATH="$F2B_BIN_DIR:$PATH"; export PATH ;;
+	*:"$RS_BIN_DIR":*) ;;
+	*) PATH="$RS_BIN_DIR:$PATH"; export PATH ;;
 esac
 
 # Resolve the immutable proxy mode and reject an opposite proxy before apt or
@@ -1485,60 +1238,13 @@ if [ "$PROXY_MODE" = caddy ]; then
 	repair_caddy_log_permissions "$LOG_DIR" dir-only
 fi
 install -d -m 0750 -o root -g abuseguard "$CONF_DIR"
-install -d -m 0750 -o abuseguard -g abuseguard "$STATE_DIR" "$REPORTS_DIR"
+install -d -m 0750 -o abuseguard -g abuseguard "$STATE_DIR"
 
 trap on_install_exit EXIT
 trap 'exit 130' INT TERM
-stage_fail2ban_rs
-# On a fresh machine (no stock jail.conf and no running fail2ban daemon),
-# install fail2ban-rs now so stock /etc/fail2ban configs exist before copying
-# AbuseGuard's filters, actions and jails. Upgrades/migrations keep the live
-# daemon running until the cutover below.
-if [ "$FAIL2BAN_RS_NEEDS_INSTALL" = 1 ] \
-	&& [ ! -f "$F2B_ETC/jail.conf" ] \
-	&& ! systemctl is-active --quiet fail2ban.service 2>/dev/null \
-	&& ! systemctl is-active --quiet fail2ban.socket 2>/dev/null; then
-	commit_fail2ban_rs
-fi
-install -d -m 0755 "$F2B_ETC/filter.d" "$F2B_ETC/action.d" "$F2B_ETC/jail.d"
-# Snapshot every fail2ban file replaced below: a failure before the engine swap
-# restores this set, then resumes the old detection instead of leaving it off.
-backup_f2b_assets
-# Install the new jail/filter/action files before the engine swap. The running
-# fail2ban keeps its old in-memory config until the final restart; this only
-# changes the on-disk config.
-log "正在安装 fail2ban 的 filter / action / jail"
-install -m 0644 "$SRC_DIR"/assets/fail2ban/filter.d/*.conf "$F2B_ETC/filter.d/"
-install -m 0644 "$SRC_DIR"/assets/fail2ban/action.d/*.conf "$F2B_ETC/action.d/"
-install -m 0644 "$SRC_DIR/assets/fail2ban/jail.d/caddy-abuseguard.local" "$F2B_ETC/jail.d/caddy-abuseguard.local"
-install -m 0644 "$SRC_DIR/assets/fail2ban/jail.d/zz-caddy-abuseguard-report.local" "$F2B_ETC/jail.d/zz-caddy-abuseguard-report.local"
-# Same jail IDs/filters/thresholds; only where the access log lives changes.
-if [ "$PROXY_MODE" = nginx ]; then
-	sed -i 's#/var/log/caddy/abuseguard-access.json#/var/log/nginx/abuseguard-access.json#g' \
-		"$F2B_ETC/jail.d/caddy-abuseguard.local" \
-		|| die "无法将 fail2ban jail 的日志路径切换到 Nginx。"
-	grep -Eq '^[[:space:]]*logpath[[:space:]]*=[[:space:]]*/var/log/nginx/abuseguard-access\.json[[:space:]]*$' "$F2B_ETC/jail.d/caddy-abuseguard.local" \
-		|| die "fail2ban jail 的 Nginx 日志路径未生效；安装未完成。"
-fi
-# Disable retired intel jails before the engine swap, even if a copy lives in
-# jail.local: the first policy apply rewrites this file with the full generated
-# ignoreip, but this early version already prevents old jails from ever running
-# the new engine after a reboot.
-if [ ! -f "$POLICY_F2B" ]; then
-	printf '[caddy-intel]\nenabled = false\n\n[sshd-intel]\nenabled = false\n' \
-		> "$POLICY_F2B"
-	chmod 0644 "$POLICY_F2B"
-fi
-# Reports carry the port that was actually attacked, so keep the SSH jail in
-# sync with the port sshd listens on instead of the hardcoded 22 default.
-ssh_port="$(detect_ssh_port)" || ssh_port=""
-if [ -n "$ssh_port" ]; then
-	sed -i -E "s/(profile=ssh-bruteforce, transport=SSH, target_port=)[0-9]+/\1$ssh_port/" \
-		"$F2B_ETC/jail.d/zz-caddy-abuseguard-report.local"
-	log "SSH 上报端口已同步为 $ssh_port"
-else
-	warn "未能探测 SSH 端口，SSH 上报端口保持默认 22（可在 /etc/fail2ban/jail.d/zz-caddy-abuseguard-report.local 手动修改）"
-fi
+stage_rustsentinel
+printf '%s\n' "$(detect_ssh_source)" > "$CONF_DIR/sshd-source"
+chmod 0644 "$CONF_DIR/sshd-source"
 
 # release_asset NAME -- URL of an asset from the selected release.
 release_asset() {
@@ -1600,7 +1306,7 @@ probe_binary() {  # FILE LABEL [EXPECTED_ENGINE_VERSION]
 # Stage a release binary beside its destination, then verify and probe it before
 # an atomic rename. A failed download, checksum, or startup check leaves the
 # currently installed binary untouched. The caller decides when to commit, so a
-# long download can finish while fail2ban still runs the old engine.
+# long download can finish while rustsentinel still runs the old engine.
 stage_release_binary() {  # URL DEST BASENAME LABEL [EXPECTED_ENGINE_VERSION]
 	local url="$1" dest="$2" fn="$3" label="$4" expected="${5:-}" tmp
 	sums_require
@@ -1649,7 +1355,7 @@ install_release_binary() {  # URL DEST BASENAME LABEL [EXPECTED_ENGINE_VERSION]
 
 # --- engine ------------------------------------------------------------------
 # Download/compile/verify into a temp beside the destination; the atomic swap
-# happens only after fail2ban is paused (commit_engine below).
+# happens only when committing the upgrade (commit_engine below).
 stage_engine() {
 	if [ -n "${ABUSEGUARD_ENGINE_BIN:-}" ]; then
 		[ -f "$ABUSEGUARD_ENGINE_BIN" ] || die "找不到 ABUSEGUARD_ENGINE_BIN 指定的文件 '$ABUSEGUARD_ENGINE_BIN'。"
@@ -1733,10 +1439,6 @@ if [ ! -f "$CONF_DIR/whitelist" ]; then
 	log "已写入 $CONF_DIR/whitelist"
 else
 	log "保留已有的 $CONF_DIR/whitelist"
-fi
-if [ ! -f "$CONF_DIR/abuseipdb-report.key" ]; then
-	install -m 0640 -o root -g abuseguard /dev/null "$CONF_DIR/abuseipdb-report.key"
-	log "已创建空的 $CONF_DIR/abuseipdb-report.key（可在面板中设置 key）"
 fi
 printf '%s\n' "$ABUSEGUARD_REPO" > "$CONF_DIR/repo"; chmod 0644 "$CONF_DIR/repo"
 
@@ -1823,7 +1525,7 @@ if [ ! -f "$CADDYFILE" ]; then
 	cat > "$CADDYFILE" <<EOF
 # 由 AbuseGuard install.sh 生成，可自由编辑。
 #
-# 全局块信任你的边缘代理，使 client_ip 为真实访客 IP（用于检测/上报）。
+# 全局块信任你的边缘代理，使 client_ip 为真实访客 IP（用于行为封禁）。
 {
 	servers {
 		protocols h1 h2
@@ -1839,7 +1541,7 @@ import ${SNIPPET}
 import ${SITES_DIR}/*.caddy
 
 # 安装器创建的仅回环自检站点，可安全删除。
-# 它在不暴露任何东西的情况下验证 日志 + fail2ban 链路是否正常。
+# 它在不暴露任何东西的情况下验证 日志 + RustSentinel 链路是否正常。
 http://127.0.0.1:8080 {
 	bind 127.0.0.1
 	import abuseguard
@@ -2174,8 +1876,6 @@ fi
 
 
 # --- systemd timers + panel --------------------------------------------------
-install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-report.service"     /etc/systemd/system/
-install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-report.timer"       /etc/systemd/system/
 install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-sync.timer"         /etc/systemd/system/
 install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-firewall.service"   /etc/systemd/system/
 install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-analyze.service"    /etc/systemd/system/
@@ -2185,16 +1885,11 @@ install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-cloudflare.timer"   /e
 stage_panel
 
 # --- optional interactive setup ----------------------------------------------
-# Ask (y/N, default No) before prompting for each secret, so a plain Enter
-# means "don't configure now". Reads from an explicitly-opened /dev/tty so it
-# works under `bash <(curl ...)` and `curl | bash`; skips cleanly with no tty
-# or when ABUSEGUARD_NONINTERACTIVE=1. Updates always preserve existing keys
-# and skip these first-install questions.
 if [ "$UPDATE_MODE" = 1 ]; then
-	log "更新模式：保留现有 API 密钥，跳过密钥询问"
+	log "更新模式：保留现有 Cloudflare token，跳过密钥询问"
 elif [ -z "${ABUSEGUARD_NONINTERACTIVE:-}" ] && { exec 3</dev/tty; } 2>/dev/null; then
 	echo
-	log "可选配置（以下两项都可稍后随时用 ag 面板设置）"
+	log "可选配置（可稍后随时用 ag 面板设置）"
 	printf '  现在设置 Cloudflare API token 吗？（用于自动签发 TLS 证书）[y/N] '
 	IFS= read -r ans <&3 || ans=""
 	case "$ans" in
@@ -2215,22 +1910,6 @@ elif [ -z "${ABUSEGUARD_NONINTERACTIVE:-}" ] && { exec 3</dev/tty; } 2>/dev/null
 			fi ;;
 		*) log "跳过 Cloudflare token" ;;
 	esac
-	printf '  现在设置 AbuseIPDB API key 吗？（用于自动上报恶意 IP）[y/N] '
-	IFS= read -r ans <&3 || ans=""
-	case "$ans" in
-		[yY]|[yY][eE][sS])
-			printf '    请粘贴 AbuseIPDB API key（回车确认）: '
-			IFS= read -r -s aipdb_key <&3 || aipdb_key=""
-			printf '\n'
-			if [ -n "$aipdb_key" ]; then
-				printf '%s\n' "$aipdb_key" > "$CONF_DIR/abuseipdb-report.key"
-				chown root:abuseguard "$CONF_DIR/abuseipdb-report.key"; chmod 0640 "$CONF_DIR/abuseipdb-report.key"
-				log "已保存 AbuseIPDB key"
-			else
-				log "未输入，跳过 AbuseIPDB key"
-			fi ;;
-		*) log "跳过 AbuseIPDB key（设置前不会上报）" ;;
-	esac
 	exec 3<&-
 else
 	log "非交互运行：跳过密钥询问（稍后用 ag 面板设置）"
@@ -2244,24 +1923,7 @@ else
 	log "正在校验 Nginx 配置"
 	nginx_validate || die "Nginx 配置校验失败。"
 fi
-log "正在校验 fail2ban 配置"
-if [ "$FAIL2BAN_RS_NEEDS_INSTALL" = 1 ] && [ "$FAIL2BAN_RS_SWAPPED" = 0 ]; then
-	PATH="$(dirname "$FAIL2BAN_RS_STAGED_CLIENT"):$PATH" fail2ban-client -t >/dev/null || die "fail2ban 配置校验失败。"
-	PATH="$(dirname "$FAIL2BAN_RS_STAGED_CLIENT"):$PATH" verify_fail2ban_jails config
-else
-	fail2ban-client -t >/dev/null || die "fail2ban 配置校验失败。"
-	verify_fail2ban_jails config
-fi
-# All long work (downloads/builds, jail files, prompts) is done while fail2ban
-# keeps running. When replacing/upgrading fail2ban-rs, stop the daemon cleanly
-# for the binary/unit swap; otherwise idle it only for the engine swap.
-if [ "$FAIL2BAN_RS_NEEDS_INSTALL" = 1 ] && [ "$FAIL2BAN_RS_SWAPPED" = 0 ]; then
-	commit_fail2ban_rs
-else
-	if [ "$F2B_UNITS_CHANGED" = 0 ]; then snapshot_fail2ban_units; fi
-	pause_fail2ban_for_upgrade
-fi
-F2B_UNITS_CHANGED=1
+commit_rustsentinel
 commit_engine
 commit_panel
 # The new policy and sync units run `policy-apply`, which only the new engine
@@ -2289,12 +1951,10 @@ systemctl enable caddy-abuseguard-policy.service >/dev/null 2>&1 \
 	|| die "无法启用开机策略恢复（caddy-abuseguard-policy.service）。"
 log "正在启用 AbuseGuard 防火墙并设置开机恢复"
 "$PANEL_BIN" --firewall-apply || die "防火墙接管失败，安装未完成。请检查上方错误后重试。"
-log "正在应用原生白名单/情报策略"
+log "正在应用原生白名单/情报策略并生成 RustSentinel 配置"
 "$ENGINE_BIN" policy-apply || die "原生白名单/情报策略应用失败，安装未完成。请检查上方错误后重试。"
 log "正在启用并启动服务"
 if [ "$PROXY_MODE" = caddy ]; then
-	# Prefer a non-disruptive reload, but restart when the existing Caddy has
-	# its admin API disabled and therefore cannot accept `caddy reload`.
 	systemctl enable caddy >/dev/null 2>&1 || true
 	systemctl reload caddy >/dev/null 2>&1 || systemctl restart caddy || die "caddy 启动失败（查看：journalctl -u caddy）"
 else
@@ -2304,42 +1964,23 @@ else
 		systemctl start nginx || die "nginx 启动失败（查看：journalctl -u nginx）"
 	fi
 	systemctl is-active --quiet nginx || die "nginx 未处于运行状态；安装未完成。"
-	# Enable only after a successful start, so a failed install does not leave
-	# an autostart policy behind.
 	systemctl enable nginx >/dev/null 2>&1 || warn "警告：无法让 nginx 开机自启。"
 fi
-case "${F2B_UNIT_ENABLED[fail2ban.service]:-}" in
-	enabled|enabled-runtime) ;;
-	*) F2B_ENABLE_CHANGED=1 ;;
-esac
-unmask_fail2ban_service
-ensure_fail2ban_logrotate
-systemctl disable --now fail2ban.socket >/dev/null 2>&1 || true
-systemctl reenable fail2ban.service >/dev/null 2>&1 || systemctl enable fail2ban.service >/dev/null 2>&1 || true
-# A reload does not attach newly installed actions to already-running jails.
-systemctl restart fail2ban.service || die "fail2ban 未能正常启动（查看：journalctl -u fail2ban）"
-verify_fail2ban_jails running
-verify_fail2ban_rs_daemon
-# Re-run against the live daemon: writes/validates ignoreip, reloads if it
-# changed, and clears bans that a newly allowlisted source still carries.
-"$ENGINE_BIN" policy-apply || die "fail2ban 就绪后应用策略失败，安装未完成。"
-remove_distro_fail2ban_pkg
+verify_rustsentinel_ready
+cleanup_legacy_artifacts
 # Only now is the cutover usable; before this point a failure restores the old
 # engine+config. Reclaim the rollback copy without waiting for the EXIT trap
 # (the interactive path execs the panel, which skips EXIT traps).
 INSTALL_COMPLETE=1
-finish_distro_backup
 discard_panel_stage
 [ -z "$ENGINE_BACKUP" ] || rm -f -- "$ENGINE_BACKUP"
 ENGINE_BACKUP=""
+cleanup_rustsentinel_rollback
 [ -z "$UNIT_ROLLBACK_DIR" ] || rm -rf -- "$UNIT_ROLLBACK_DIR"
 UNIT_ROLLBACK_DIR=""
-[ -z "$F2B_ROLLBACK_DIR" ] || rm -rf -- "$F2B_ROLLBACK_DIR"
-F2B_ROLLBACK_DIR=""
-cleanup_fail2ban_rs_stage
-cleanup_fail2ban_rs_rollback
-systemctl enable caddy-abuseguard-report.timer caddy-abuseguard-sync.timer >/dev/null 2>&1 || true
-systemctl restart caddy-abuseguard-report.timer caddy-abuseguard-sync.timer >/dev/null 2>&1 || true
+cleanup_rustsentinel_stage
+systemctl enable caddy-abuseguard-sync.timer >/dev/null 2>&1 || true
+systemctl restart caddy-abuseguard-sync.timer >/dev/null 2>&1 || true
 if systemctl is-active --quiet caddy-abuseguard-cloudflare.timer 2>/dev/null; then
 	systemctl restart caddy-abuseguard-cloudflare.timer >/dev/null 2>&1 || true
 fi
@@ -2349,8 +1990,8 @@ if ! systemctl enable --now caddy-abuseguard-analyze.service >/dev/null 2>&1 \
 fi
 
 log "AbuseGuard 安装完成。"
-log "已启用 SSH 防护；Web、SSH 和手动封禁共用白名单，并按源 IP 拦截所有端口。"
-log "原生白名单/情报策略已应用；外部修改白名单后运行：sudo ag --policy-apply"
+log "已启用 RustSentinel（Web + SSH 指数退避封禁、IPv6 /64，全端口拦截）与第三方威胁情报内核拦截。"
+log "外部修改白名单后运行：sudo ag --policy-apply"
 if [ "$PROXY_MODE" = caddy ]; then
 cat <<EOF
 

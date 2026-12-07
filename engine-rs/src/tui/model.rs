@@ -28,9 +28,6 @@ pub enum SettingsAction {
     ChangeRootPassword,
     AddSshKey,
     DelSshKey(usize),
-    FlushReport,
-    SetAbuseKey,
-    ToggleReport,
     CycleLogFilter,
     ViewLogsModal,
     RefreshLogs,
@@ -118,7 +115,7 @@ pub enum LogFilter {
     All,
     Proxy,
     Certbot,
-    Fail2ban,
+    Sentinel,
 }
 
 impl LogFilter {
@@ -128,10 +125,10 @@ impl LogFilter {
                 LogFilter::All,
                 LogFilter::Proxy,
                 LogFilter::Certbot,
-                LogFilter::Fail2ban,
+                LogFilter::Sentinel,
             ]
         } else {
-            &[LogFilter::All, LogFilter::Proxy, LogFilter::Fail2ban]
+            &[LogFilter::All, LogFilter::Proxy, LogFilter::Sentinel]
         }
     }
 
@@ -309,10 +306,6 @@ pub struct PanelData {
     pub ssh: SshData,
     #[serde(default)]
     pub repo: String,
-    #[serde(default)]
-    pub reporting_on: bool,
-    #[serde(default)]
-    pub report_key_set: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -322,7 +315,7 @@ pub struct LogsData {
     #[serde(default)]
     pub certbot: Vec<String>,
     #[serde(default)]
-    pub fail2ban: Vec<String>,
+    pub sentinel: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -380,7 +373,6 @@ pub enum FormSubmit {
     ChangeSshPort,
     AddSshKey,
     ChangeRootPassword,
-    SetAbuseKey,
 }
 
 #[derive(Debug, Clone)]
@@ -454,9 +446,6 @@ pub enum PendingAction {
     },
     SshPassword { p1: String, p2: String },
     SyncIntel,
-    FlushReport,
-    SetAbuseKey { key: String },
-    ToggleReport,
     ViewRuleset,
     Update,
     Uninstall,
@@ -483,9 +472,6 @@ impl PendingAction {
             PendingAction::SshKeyDel { .. } => "正在删除 SSH 公钥...",
             PendingAction::SshPassword { .. } => "正在更新 root 密码...",
             PendingAction::SyncIntel => "正在同步威胁情报并应用内核策略...",
-            PendingAction::FlushReport => "正在发送 AbuseIPDB 上报队列...",
-            PendingAction::SetAbuseKey { .. } => "正在保存 AbuseIPDB API Key...",
-            PendingAction::ToggleReport => "正在切换自动上报开关...",
             PendingAction::ViewRuleset => "正在读取全部 nftables 规则...",
             PendingAction::Update => "正在启动更新...",
             PendingAction::Uninstall => "正在启动卸载...",
@@ -587,10 +573,10 @@ impl App {
         if !self.panel.backend_error.is_empty() {
             issues.push(self.panel.backend_error.clone());
         }
-        match self.snapshot.services.fail2ban {
+        match self.snapshot.services.sentinel {
             Some("active") => {}
-            Some(_) => issues.push("Fail2Ban 未运行".to_string()),
-            None => issues.push("Fail2Ban 状态未知".to_string()),
+            Some(_) => issues.push("RustSentinel 未运行".to_string()),
+            None => issues.push("RustSentinel 状态未知".to_string()),
         }
         match self.snapshot.firewall_table_present {
             Some(true) => {}
@@ -621,8 +607,8 @@ impl App {
                         out.push(("certbot", l.as_str()));
                     }
                 }
-                for l in &self.logs.fail2ban {
-                    out.push(("fail2ban", l.as_str()));
+                for l in &self.logs.sentinel {
+                    out.push(("rustsentinel", l.as_str()));
                 }
             }
             LogFilter::Proxy => {
@@ -635,9 +621,9 @@ impl App {
                     out.push(("certbot", l.as_str()));
                 }
             }
-            LogFilter::Fail2ban => {
-                for l in &self.logs.fail2ban {
-                    out.push(("fail2ban", l.as_str()));
+            LogFilter::Sentinel => {
+                for l in &self.logs.sentinel {
+                    out.push(("rustsentinel", l.as_str()));
                 }
             }
         }
@@ -689,13 +675,7 @@ impl App {
             return;
         }
 
-        if matches!(
-            action,
-            PendingAction::SyncIntel
-                | PendingAction::FlushReport
-                | PendingAction::SetAbuseKey { .. }
-                | PendingAction::ToggleReport
-        ) {
+        if matches!(action, PendingAction::SyncIntel) {
             self.intel_last_output = if lines.is_empty() {
                 vec![if ok { "执行完成。".into() } else { "执行失败。".into() }]
             } else {
@@ -1038,7 +1018,7 @@ impl App {
             .banned_total
             .map(format_thousands)
             .unwrap_or_else(|| "未知".to_string());
-        let (f2b_txt, f2b_tone) = match self.snapshot.services.fail2ban {
+        let (rs_txt, rs_tone) = match self.snapshot.services.sentinel {
             Some("active") => ("运行中", RowTone::Ok),
             Some(_) => ("未运行", RowTone::Err),
             None => ("未知", RowTone::Warn),
@@ -1049,16 +1029,16 @@ impl App {
                 l_label: "活跃行为封禁".to_string(),
                 l_value: format!("{} 条（累计 {}）", self.panel.banned.len(), banned_total),
                 l_tone: RowTone::Normal,
-                r_label: "Fail2Ban".to_string(),
-                r_value: f2b_txt.to_string(),
-                r_tone: f2b_tone,
+                r_label: "RustSentinel".to_string(),
+                r_value: rs_txt.to_string(),
+                r_tone: rs_tone,
             },
             SettingsRow::Pair {
                 l_label: "IP 白名单".to_string(),
                 l_value: format!("{} 条", self.panel.whitelist.len()),
                 l_tone: RowTone::Normal,
                 r_label: "豁免范围".to_string(),
-                r_value: "免封禁/上报（仍受端口限制）".to_string(),
+                r_value: "免封禁（仍受端口限制）".to_string(),
                 r_tone: RowTone::Muted,
             },
             SettingsRow::Blank,
@@ -1073,7 +1053,7 @@ impl App {
             SettingsRow::Item {
                 label: "手动输入 IP 解封".to_string(),
                 detail: String::new(),
-                value: "从所有 Fail2Ban Jail 移除".to_string(),
+                value: "从全部 Jail 移除".to_string(),
                 tone: RowTone::Muted,
                 action: SettingsAction::UnbanIpPrompt,
             },
@@ -1287,23 +1267,8 @@ impl App {
             Some(false) => ("未应用".to_string(), RowTone::Warn),
             None => ("未知".to_string(), RowTone::Warn),
         };
-        let (rep_txt, rep_tone) = if self.panel.reporting_on {
-            if self.panel.report_key_set {
-                ("已开启", RowTone::Ok)
-            } else {
-                ("等待配置 Key", RowTone::Warn)
-            }
-        } else {
-            ("已关闭", RowTone::Muted)
-        };
-        let (key_txt, key_tone) = if self.panel.report_key_set {
-            ("已配置", RowTone::Ok)
-        } else {
-            ("未配置", RowTone::Muted)
-        };
-
         let mut rows = vec![
-            SettingsRow::Section("情报与上报状态".to_string()),
+            SettingsRow::Section("威胁情报状态".to_string()),
             SettingsRow::Pair {
                 l_label: "本地情报库".to_string(),
                 l_value: local,
@@ -1316,51 +1281,14 @@ impl App {
                 r_value: applied,
                 r_tone: applied_tone,
             },
-            SettingsRow::Pair {
-                l_label: "自动上报".to_string(),
-                l_value: rep_txt.to_string(),
-                l_tone: rep_tone,
-                r_label: "API Key".to_string(),
-                r_value: key_txt.to_string(),
-                r_tone: key_tone,
-            },
             SettingsRow::Blank,
-            SettingsRow::Section("操作与配置".to_string()),
+            SettingsRow::Section("操作".to_string()),
             SettingsRow::Item {
                 label: "立即同步威胁情报并应用内核".to_string(),
                 detail: String::new(),
                 value: "拉取最新情报库".to_string(),
                 tone: RowTone::Muted,
                 action: SettingsAction::SyncIntel,
-            },
-            SettingsRow::Item {
-                label: "立即发送上报队列".to_string(),
-                detail: String::new(),
-                value: "冲刷待上报记录".to_string(),
-                tone: RowTone::Muted,
-                action: SettingsAction::FlushReport,
-            },
-            SettingsRow::Item {
-                label: "AbuseIPDB API Key".to_string(),
-                detail: String::new(),
-                value: key_txt.to_string(),
-                tone: key_tone,
-                action: SettingsAction::SetAbuseKey,
-            },
-            SettingsRow::Item {
-                label: "自动上报开关".to_string(),
-                detail: String::new(),
-                value: if self.panel.reporting_on {
-                    "已开启".to_string()
-                } else {
-                    "已关闭".to_string()
-                },
-                tone: if self.panel.reporting_on {
-                    RowTone::Ok
-                } else {
-                    RowTone::Muted
-                },
-                action: SettingsAction::ToggleReport,
             },
         ];
 
@@ -1379,19 +1307,11 @@ impl App {
                 self.snapshot.timers.sync.state,
                 self.snapshot.timers.sync.next.as_deref(),
             );
-            let rep_c = timer_cell(
-                "上报队列冲刷",
-                self.snapshot.timers.report.state,
-                self.snapshot.timers.report.next.as_deref(),
-            );
             rows.push(SettingsRow::Section("定时计划".to_string()));
-            rows.push(SettingsRow::Pair {
-                l_label: sync_c.0,
-                l_value: sync_c.1,
-                l_tone: sync_c.2,
-                r_label: rep_c.0,
-                r_value: rep_c.1,
-                r_tone: rep_c.2,
+            rows.push(SettingsRow::Info {
+                label: sync_c.0,
+                value: sync_c.1,
+                tone: sync_c.2,
             });
         }
         rows
@@ -1407,7 +1327,7 @@ impl App {
             LogFilter::All => "全部",
             LogFilter::Proxy => self.backend_label(),
             LogFilter::Certbot => "Certbot",
-            LogFilter::Fail2ban => "Fail2Ban",
+            LogFilter::Sentinel => "RustSentinel",
         };
         let logs = self.filtered_logs();
         let log_count = logs.len();
@@ -1488,10 +1408,10 @@ impl App {
             return match self.home_idx {
                 0 => "管理受保护反向代理站点与 Cloudflare DNS-01 证书配置。".to_string(),
                 1 => "开关 IPv4/IPv6 入站、开放与关闭端口、查看完整 nftables 规则集。".to_string(),
-                2 => "查看并解封 Fail2Ban 封禁 IP，手动封禁或管理 IP 白名单。".to_string(),
+                2 => "查看并解封 RustSentinel 封禁 IP，手动封禁或管理 IP 白名单。".to_string(),
                 3 => "更换 SSH 监听端口、切换密码/密钥认证策略与管理 root 公钥。".to_string(),
-                4 => "同步威胁情报内核黑名单、配置 AbuseIPDB API Key 与自动上报。".to_string(),
-                5 => "筛选与全屏浏览代理/Fail2Ban 日志，执行 AbuseGuard 更新或卸载。".to_string(),
+                4 => "同步第三方威胁情报内核黑名单并查看定时同步状态。".to_string(),
+                5 => "筛选与全屏浏览代理/RustSentinel 日志，执行 AbuseGuard 更新或卸载。".to_string(),
                 6 => "立即拉取最新威胁情报名单并刷新内核 nftables 拦截表。".to_string(),
                 7 => "重新采集全部服务状态、端口、封禁、站点与威胁情报统计。".to_string(),
                 8 => "退出控制面板（需要旧版编号菜单可运行 ag --classic）。".to_string(),
@@ -1531,12 +1451,9 @@ impl App {
             Some(SettingsAction::ChangeRootPassword) => "按 Enter 更新系统 root 用户登录密码。".to_string(),
             Some(SettingsAction::AddSshKey) => "按 Enter 粘贴并追加一条新的 root SSH 公钥。".to_string(),
             Some(SettingsAction::DelSshKey(_)) => "按 Enter 或 d 删除选中公钥（删除最后一把公钥需输入 yes）。".to_string(),
-            Some(SettingsAction::FlushReport) => "按 Enter 立即冲刷并发送当前待上报的 AbuseIPDB 队列。".to_string(),
-            Some(SettingsAction::SetAbuseKey) => "按 Enter 设置或更换 AbuseIPDB API Key。".to_string(),
-            Some(SettingsAction::ToggleReport) => "按 Enter/Space 开启或关闭恶意 IP 自动上报。".to_string(),
             Some(SettingsAction::CycleLogFilter) => "按 Enter/Space 轮换日志来源过滤条件。".to_string(),
             Some(SettingsAction::ViewLogsModal) => "按 Enter 打开全屏日志查看器（支持 ↑↓ / PgUpDn 滚动）。".to_string(),
-            Some(SettingsAction::RefreshLogs) => "按 Enter 重新拉取最新代理与 Fail2Ban 日志。".to_string(),
+            Some(SettingsAction::RefreshLogs) => "按 Enter 重新拉取最新代理与 RustSentinel 日志。".to_string(),
             Some(SettingsAction::Update) => "按 Enter 启动 AbuseGuard 官方更新流程，完成后自动重启面板。".to_string(),
             Some(SettingsAction::Uninstall) => "高危操作：按 Enter 转交交互式卸载流程，请确认后再执行。".to_string(),
             None => "按 ← / Esc / 0 返回主面板。".to_string(),
@@ -1806,7 +1723,7 @@ impl App {
                     self.modal = Some(Modal::Confirm(ConfirmModal {
                         title: format!("解封 IP：{}", ip),
                         lines: vec![
-                            format!("将清除 {} 在所有 Fail2Ban jail 中的行为封禁（{}）。", ip, item.jail),
+                            format!("将清除 {} 在所有 RustSentinel jail 中的行为封禁（{}）。", ip, item.jail),
                             "若该 IP 仍在威胁情报名单上，内核仍会拦截；放行请加入白名单。".to_string(),
                         ],
                         danger: false,
@@ -1835,7 +1752,7 @@ impl App {
                         title: "删除白名单条目".to_string(),
                         lines: vec![
                             format!("将从白名单删除：{}", entry),
-                            "删除后将自动重新应用内核与 Fail2Ban 策略。".to_string(),
+                            "删除后将自动重新应用内核情报与 RustSentinel 策略。".to_string(),
                         ],
                         danger: true,
                         require_yes: false,
@@ -1943,12 +1860,6 @@ impl App {
                 }
                 CommandEffect::None
             }
-            SettingsAction::FlushReport => CommandEffect::RunAction(PendingAction::FlushReport),
-            SettingsAction::SetAbuseKey => {
-                self.open_abuse_key_modal();
-                CommandEffect::None
-            }
-            SettingsAction::ToggleReport => CommandEffect::RunAction(PendingAction::ToggleReport),
             SettingsAction::CycleLogFilter => {
                 self.log_filter = self.log_filter.next(self.is_nginx());
                 CommandEffect::None
@@ -2033,7 +1944,7 @@ impl App {
     fn open_unban_modal(&mut self) {
         self.modal = Some(Modal::Form(FormModal {
             title: "解封 IP".to_string(),
-            hint: "清除该 IP 在所有 Fail2Ban jail 中的定时行为封禁。".to_string(),
+            hint: "清除该 IP 在所有 RustSentinel jail 中的行为封禁。".to_string(),
             fields: vec![FormField::text("目标 IP", "例如 198.51.100.10")],
             active: 0,
             error: None,
@@ -2123,17 +2034,6 @@ impl App {
                 },
             }));
         }
-    }
-
-    fn open_abuse_key_modal(&mut self) {
-        self.modal = Some(Modal::Form(FormModal {
-            title: "设置 AbuseIPDB API Key".to_string(),
-            hint: "将以 0640 权限保存至 /etc/caddy-abuseguard/abuseipdb-report.key。".to_string(),
-            fields: vec![FormField::secret("API Key", "粘贴 AbuseIPDB API Key")],
-            active: 0,
-            error: None,
-            submit: FormSubmit::SetAbuseKey,
-        }));
     }
 
     fn handle_modal_key(&mut self, key: KeyEvent) -> CommandEffect {
@@ -2408,15 +2308,6 @@ impl App {
                     return CommandEffect::None;
                 }
                 CommandEffect::RunAction(PendingAction::SshPassword { p1, p2 })
-            }
-            FormSubmit::SetAbuseKey => {
-                let key = val(0);
-                if key.is_empty() {
-                    form.error = Some("API Key 不能为空。".to_string());
-                    self.modal = Some(Modal::Form(form));
-                    return CommandEffect::None;
-                }
-                CommandEffect::RunAction(PendingAction::SetAbuseKey { key })
             }
         }
     }

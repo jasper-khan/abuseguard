@@ -31,11 +31,14 @@ ensure_local_bin_path() {
 	export PATH
 }
 ensure_local_bin_path
+case ":$PATH:" in
+	*:/usr/local/sbin:*) ;;
+	*) PATH="$PATH:/usr/local/sbin"; export PATH ;;
+esac
 
 CONF_DIR=/etc/caddy-abuseguard
 CONFIG="$CONF_DIR/config.json"
 WHITELIST="$CONF_DIR/whitelist"
-KEYFILE="$CONF_DIR/abuseipdb-report.key"
 # 后端在首次安装时固定，root 只读标记记录；面板只读，不提供切换。
 WEB_SERVER_FILE="$CONF_DIR/web-server"
 ENGINE=/usr/local/libexec/caddy-abuseguard
@@ -47,7 +50,7 @@ CADDYFILE=/etc/caddy/Caddyfile
 SITES_DIR=/etc/caddy/sites
 STATE_DIR=/var/lib/caddy-abuseguard
 INTEL="$STATE_DIR/intel.txt"
-JAILS="caddy-rate-local caddy-probe-h1 caddy-probe-h2 sshd"
+JAILS="web sshd manual"
 PANEL_REFRESH_SECONDS=1800
 FIREWALL_FILE="$CONF_DIR/firewall.nft"
 PORT_NOTES_FILE="$CONF_DIR/port-notes.tsv"
@@ -60,7 +63,6 @@ SSHD_DROPIN="$SSHD_DROPIN_DIR/99-abuseguard-port.conf"
 SSHD_AUTH_DROPIN="$SSHD_DROPIN_DIR/00-abuseguard-auth.conf"
 SSH_ROOT_HOME=/root/.ssh
 SSH_AUTH_KEYS="$SSH_ROOT_HOME/authorized_keys"
-SSH_REPORT_JAIL=/etc/fail2ban/jail.d/zz-caddy-abuseguard-report.local
 REPO_FILE="$CONF_DIR/repo"
 ABUSEGUARD_REPO="${ABUSEGUARD_REPO:-$( [ -f "$REPO_FILE" ] && cat "$REPO_FILE" || echo jasper-khan/abuseguard )}"
 
@@ -238,13 +240,8 @@ panel_status_value() {
 	jq -r "$2 | if . == null then empty else . end" 2>/dev/null <<< "$1"
 }
 
-reporting_state() {
-	[ -f "$CONFIG" ] || { echo "?"; return; }
-	[ "$(jq -r '.abuseipdb.enabled' "$CONFIG" 2>/dev/null)" = "true" ] && echo on || echo off
-}
-
 # Root engine subcommand: validates the whitelist + feed in-process, applies one
-# nft transaction, writes boot snapshots and regenerates fail2ban ignoreip.
+# nft transaction, writes boot snapshots and updates rustsentinel config.
 policy_apply() {
 	[ -x "$ENGINE" ] || { echo "  引擎缺失；请重新运行安装/更新。" >&2; return 1; }
 	"$ENGINE" policy-apply
@@ -260,17 +257,15 @@ intel_table_present() {
 }
 
 header() {
-	local snapshot mode proxy_label proxy_state f2b intel banned rep age version ssh_ports sites applied applied_age
-	local key firewall_ok intel_ok issue_text='' protect_value report_value intel_note applied_note site_data
+	local snapshot mode proxy_label proxy_state rs intel banned age version ssh_ports sites applied applied_age
+	local firewall_ok intel_ok issue_text='' protect_value intel_note applied_note site_data
 	snapshot="$(panel_status_snapshot)" || snapshot='{}'
 	mode="$(panel_status_value "$snapshot" '.backend')"
 	case "$mode" in nginx) proxy_label=Nginx ;; caddy) proxy_label=Caddy ;; *) proxy_label='后端' ;; esac
 	proxy_state="$(panel_status_value "$snapshot" '.services.proxy')"
-	f2b="$(panel_status_value "$snapshot" '.services.fail2ban')"
+	rs="$(panel_status_value "$snapshot" '.services.sentinel')"
 	intel="$(panel_status_value "$snapshot" '.intel.local_entries')"
 	banned="$(panel_status_value "$snapshot" '.banned_total')"
-	rep="$(panel_status_value "$snapshot" '.reporting_enabled')"
-	key="$(panel_status_value "$snapshot" '.report_key_present')"
 	age="$(panel_status_value "$snapshot" '.intel.synced_age_hours')"
 	applied="$(panel_status_value "$snapshot" '.intel.applied_entries')"
 	applied_age="$(panel_status_value "$snapshot" '.intel.applied_age_hours')"
@@ -294,9 +289,9 @@ header() {
 	elif [ "$proxy_state" != active ]; then issue_text="$proxy_label 未运行"
 	elif [ "$mode" = nginx ] && ! nginx_runtime_load >/dev/null 2>&1; then issue_text='Nginx 辅助脚本缺失'
 	fi
-	if [ "$f2b" != active ]; then
+	if [ "$rs" != active ]; then
 		[ -z "$issue_text" ] || issue_text+=' · '
-		if [ -z "$f2b" ]; then issue_text+='Fail2Ban 状态未知'; else issue_text+='Fail2Ban 未运行'; fi
+		if [ -z "$rs" ]; then issue_text+='RustSentinel 状态未知'; else issue_text+='RustSentinel 未运行'; fi
 	fi
 	if [ "$firewall_ok" != true ]; then
 		[ -z "$issue_text" ] || issue_text+=' · '
@@ -307,16 +302,10 @@ header() {
 		if [ "$intel_ok" = false ]; then issue_text+='情报策略未应用'; else issue_text+='情报策略状态未知'; fi
 	fi
 	if [ -z "$issue_text" ]; then
-		protect_value="${C_G}正常${C_0}（${proxy_label} / Fail2Ban / 防火墙）"
+		protect_value="${C_G}正常${C_0}（${proxy_label} / RustSentinel / 防火墙）"
 	else
 		protect_value="${C_Y}需要检查${C_0}（${issue_text}）"
 	fi
-	case "$rep:$key" in
-		true:true) report_value="${C_G}已开启${C_0}" ;;
-		true:false) report_value="${C_Y}未配置 API Key${C_0}" ;;
-		false:*) report_value='已关闭' ;;
-		*) report_value='未知' ;;
-	esac
 	if [ -z "$age" ]; then intel_note="同步时间未知"
 	elif [ "$age" -gt 12 ]; then intel_note="${C_Y}${age} 小时前，建议检查${C_0}"
 	else intel_note="${age} 小时前同步"
@@ -332,7 +321,6 @@ header() {
 	if [ -z "$intel" ]; then panel_kv "情报库" "条目未知（${intel_note}）"
 	else panel_kv "情报库" "${C_H}$(thousands "$intel")${C_0} 条（${intel_note}）"; fi
 	panel_kv "内核策略" "$applied_note"
-	panel_kv "自动上报" "$report_value"
 	panel_kv "SSH 端口" "${C_H}${ssh_ports}${C_0}"
 	panel_kv "保护站点" "${C_H}${sites}${C_0}"
 	panel_kv "版本" "${version:-未知}"
@@ -356,11 +344,11 @@ act_status() {
 	panel_start "运行概览"
 	panel_row " ${C_D}服务${C_0}"
 	panel_row " $(panel_pad "$proxy_svc" 24)$(panel_service_state "$(panel_status_value "$snapshot" '.services.proxy')")"
-	panel_row " $(panel_pad fail2ban 24)$(panel_service_state "$(panel_status_value "$snapshot" '.services.fail2ban')")"
-	timers=(report sync)
+	panel_row " $(panel_pad rustsentinel 24)$(panel_service_state "$(panel_status_value "$snapshot" '.services.sentinel')")"
+	timers=(sync)
 	[ "$mode" != nginx ] || timers+=(certbot)
 	for u in "${timers[@]}"; do
-		case "$u" in report) desc="上报队列冲刷" ;; sync) desc="威胁情报同步" ;; certbot) desc="证书自动续期" ;; esac
+		case "$u" in sync) desc="威胁情报同步" ;; certbot) desc="证书自动续期" ;; esac
 		case "$(panel_status_value "$snapshot" ".timers.$u.state")" in
 			active)
 				next="$(panel_status_value "$snapshot" ".timers.$u.next")"
@@ -412,9 +400,8 @@ act_status() {
 }
 
 jail_banned_ips() {
-	fail2ban-client status "$1" 2>/dev/null \
-		| sed -n 's/.*Banned IP list:[[:space:]]*//p' \
-		| tr ' \t' '\n\n' | sed '/^$/d'
+	rustsentinel status --json 2>/dev/null \
+		| jq -r --arg j "$1" '.bans[]? | select(.jail == $j) | .ip' 2>/dev/null || true
 }
 
 act_banned() {
@@ -433,18 +420,18 @@ act_unban() {
 	ip="$(printf '%s' "$ip" | tr -d '[:space:]')"
 	[ -z "$ip" ] && return
 	wl_valid "$ip" || { echo "  IP 格式无效。"; pause; return; }
-	if fail2ban-client unban "$ip" >/dev/null 2>&1; then
-		echo "  已清除 $ip 的定时行为封禁（所有 jail）。"
+	if rustsentinel unban "$ip" >/dev/null 2>&1; then
+		echo "  已清除 $ip 的行为封禁（所有 jail）。"
 	else
 		echo "  解封失败，或该 IP 当前未被封禁。"
 	fi
 	# A cleared behaviour ban does not override the feed: say so instead of
 	# implying the source is now reachable.
 	rc=0
-	"$ENGINE" allowlist-check --ip "$ip" >/dev/null 2>&1 || rc=$?
+	"$ENGINE" allowlist-check --ip "${ip%%/*}" >/dev/null 2>&1 || rc=$?
 	if [ "$rc" = 0 ]; then
 		echo "  该 IP 在白名单中；内核情报例外已放行，仍受端口规则限制。"
-	elif nft get element inet "$INTEL_TABLE" block4 '{' "$ip" '}' >/dev/null 2>&1; then
+	elif [[ "$ip" != *:* && "$ip" != */* ]] && nft get element inet "$INTEL_TABLE" block4 '{' "$ip" '}' >/dev/null 2>&1; then
 		echo "  ${C_Y}注意：$ip 仍在威胁情报名单上，内核仍会拦截。要放行请加入白名单。${C_0}"
 	fi
 	pause
@@ -464,13 +451,10 @@ act_ban() {
 		1) ;;
 		*) echo "  无法可靠检查白名单，已取消封禁。"; pause; return ;;
 	esac
-	# All AbuseGuard jails drop every port/protocol by source IP. Use
-	# caddy-rate-local: it only drops and never queues an AbuseIPDB report, so a
-	# manual ban is never submitted as an observed attack.
-	if fail2ban-client set caddy-rate-local banip "$ip" >/dev/null 2>&1; then
-		echo "  已封禁 $ip（caddy-rate-local，90 天）。"
+	if rustsentinel ban "$ip" 90d >/dev/null 2>&1; then
+		echo "  已封禁 $ip（manual，90 天）。"
 	else
-		echo "  封禁失败（检查 jail 是否启用）。"
+		echo "  封禁失败（检查 rustsentinel 是否运行）。"
 	fi
 	pause
 }
@@ -500,11 +484,10 @@ wl_commit() {
 }
 
 # The root engine subcommand validates, applies the intel/allow nft transaction,
-# regenerates fail2ban ignoreip and clears bans for newly allowlisted sources.
-# A failure is reported to the operator instead of pretending the change is live.
+# regenerates rustsentinel config and reloads (lifting bans for newly allowlisted sources).
 wl_apply() {
 	if policy_apply; then
-		echo "  白名单与内核/ fail2ban 策略已同步。"
+		echo "  白名单与内核/RustSentinel 策略已同步。"
 		return 0
 	fi
 	echo "  ${C_Y}白名单已保存，但策略应用失败；上一次生效的策略仍然保留。${C_0}"
@@ -517,7 +500,7 @@ act_whitelist() {
 	local line ip num target tmp c i
 	while true; do
 		panel_start "防火墙 / IP 白名单"
-		panel_row " 白名单 IP 不会被封禁或上报，仍受端口规则限制。"
+		panel_row " 白名单 IP 不会被封禁，仍受端口规则限制。"
 		items=()
 		while IFS= read -r line; do
 			line="${line%%#*}"; line="$(printf '%s' "$line" | tr -d '[:space:]')"
@@ -589,19 +572,18 @@ act_whitelist() {
 	done
 }
 
-# ---- 本机防火墙（安装时启用，IP 自动封禁由 fail2ban 执行） ----
+# ---- 本机防火墙（安装时启用，IP 自动封禁由 RustSentinel 执行） ----
 firewall_running() { nft list table inet caddy_abuseguard >/dev/null 2>&1; }
 
 firewall_check_conflicts() {
 	local conflicts
 	# An accept here cannot override another base chain's drop. Ignore empty
-	# accept chains, our managed tables (port + independent intel) and Fail2Ban;
-	# reject competing input rules. Terse output omits set elements; only chains
-	# and rules are inspected.
+	# accept chains and our managed tables (port, intel, rustsentinel);
+	# reject competing input rules.
 	conflicts="$(nft -t -j list ruleset | jq -r '
 		.nftables as $objects | $objects[] | .chain // empty |
 		select(.hook == "input" and (.family == "inet" or .family == "ip" or .family == "ip6")) |
-		select(.table != "caddy_abuseguard" and .table != "caddy_abuseguard_intel" and .table != "f2b-table") |
+		select(.table != "caddy_abuseguard" and .table != "caddy_abuseguard_intel" and .table != "rustsentinel") |
 		. as $chain |
 		select(.policy == "drop" or any($objects[];
 			.rule.family == $chain.family and .rule.table == $chain.table and .rule.chain == $chain.name)) |
@@ -1149,11 +1131,6 @@ act_ssh_port() {
 		echo "端口已切换，但无法删除 SSH 配置备份：$backup" >&2
 	fi
 
-	# 上报元数据切到最终端口；旧端口只是过渡期保留。
-	if [ -f "$SSH_REPORT_JAIL" ]; then
-		sed -i -E "s/(profile=ssh-bruteforce, transport=SSH, target_port=)[0-9]+/\1$new/" "$SSH_REPORT_JAIL"
-		fail2ban-client reload >/dev/null 2>&1 || echo "fail2ban 重载失败，SSH 上报端口可能未生效。" >&2
-	fi
 	echo "新端口 $new 已开启，旧端口 $cur 仍监听。"
 	echo "请用新端口重新登录确认，然后到「防火墙」关闭旧端口。"
 }
@@ -1705,17 +1682,6 @@ act_sync() {
 	policy_apply || echo "  策略应用失败；上一次生效的策略保持不变。"
 	pause
 }
-act_flush() { runuser -u abuseguard -- "$ENGINE" report send-auto; pause; }
-
-act_key() {
-	read -r -s -p "AbuseIPDB API key（留空=保持当前）: " k
-	echo
-	if [ -n "$k" ]; then
-		printf '%s\n' "$k" > "$KEYFILE"; chown root:abuseguard "$KEYFILE"; chmod 0640 "$KEYFILE"
-		echo "已保存 key。"
-	fi
-	pause
-}
 
 act_cftoken() {
 	read -r -p "Cloudflare API token（留空=保持当前）: " t
@@ -1778,31 +1744,8 @@ act_cftoken() {
 	return 1
 }
 
-act_toggle() {
-	[ -f "$CONFIG" ] || { echo "没有配置文件"; pause; return; }
-	local en newv tmp
-	en="$(jq -r '.abuseipdb.enabled' "$CONFIG" 2>/dev/null)"
-	[ "$en" = "true" ] && newv=false || newv=true
-	tmp="$(mktemp)"
-	if jq ".abuseipdb.enabled = $newv" "$CONFIG" > "$tmp"; then cat "$tmp" > "$CONFIG"; fi
-	rm -f "$tmp"
-	[ "$newv" = true ] && echo "AbuseIPDB 上报已开启" || echo "AbuseIPDB 上报已关闭"
-	pause
-}
-
-show_fail2ban_logs() {
-	local target=""
-	target="$(fail2ban-client get logtarget 2>/dev/null | sed -n '/^[[:space:]]*`-/{ s/^[[:space:]]*`-[[:space:]]*//; s/[[:space:]]*$//; p; q; }')" || true
-	case "${target^^}" in
-		/*)
-			if [ -r "$target" ]; then
-				tail -n 20 -- "$target" 2>/dev/null
-			else
-				journalctl -u fail2ban -n 20 --no-pager 2>/dev/null
-			fi ;;
-		*)
-			journalctl -u fail2ban -n 20 --no-pager 2>/dev/null ;;
-	esac
+show_sentinel_logs() {
+	journalctl -u rustsentinel -n 20 --no-pager 2>/dev/null
 }
 
 act_logs() {
@@ -1816,8 +1759,8 @@ act_logs() {
 			echo "-- caddy（最近 20 条）--"; journalctl -u caddy -n 20 --no-pager 2>/dev/null ;;
 		*) echo "后端选择记录异常，未读取反向代理日志。" ;;
 	esac
-	echo "-- fail2ban（最近 20 条）--"
-	show_fail2ban_logs
+	echo "-- rustsentinel（最近 20 条）--"
+	show_sentinel_logs
 	pause
 }
 
@@ -1871,27 +1814,14 @@ act_uninstall() {
 act_intel() {
 	local choice
 	while true; do
-		panel_start "情报与上报"
-		if [ "$(reporting_state)" = on ]; then
-			if [ -s "$KEYFILE" ]; then panel_row " AbuseIPDB 自动上报：${C_G}已开启${C_0}"
-			else panel_row " AbuseIPDB 自动上报：${C_Y}等待配置 API Key${C_0}"; fi
-		else
-			panel_row " AbuseIPDB 自动上报：${C_D}已关闭${C_0}"
-		fi
-		panel_sep
+		panel_start "威胁情报"
 		panel_option 1 "立即同步威胁情报"
-		panel_option 2 "立即发送上报队列"
-		panel_option 3 "设置 AbuseIPDB API Key"
-		panel_option 4 "开关自动上报"
 		panel_footer "返回首页"
-		read -r -p "  请输入选项 [0-4]（回车返回）: " choice || return
+		read -r -p "  请输入选项 [0-1]（回车返回）: " choice || return
 		case "$choice" in
-			1) panel_title "情报与上报 / 同步情报"; act_sync ;;
-			2) panel_title "情报与上报 / 发送上报队列"; act_flush ;;
-			3) panel_title "情报与上报 / AbuseIPDB API Key"; act_key ;;
-			4) panel_title "情报与上报 / 自动上报"; act_toggle ;;
+			1) panel_title "威胁情报 / 同步情报"; act_sync ;;
 			''|0) return ;;
-			*) echo "请输入 0–4 之间的菜单编号。"; pause ;;
+			*) echo "请输入 0–1 之间的菜单编号。"; pause ;;
 		esac
 	done
 }
@@ -1923,7 +1853,7 @@ menu() {
 	panel_option 2 "站点与证书"
 	panel_option 3 "防火墙"
 	panel_option 4 "SSH 与登录"
-	panel_option 5 "情报与上报"
+	panel_option 5 "威胁情报"
 	panel_option 6 "系统维护"
 	panel_footer "退出面板"
 	read -r -t "$PANEL_REFRESH_SECONDS" -p "  请输入选项 [0-6]: " choice
@@ -1961,8 +1891,7 @@ tui_data() {
 			local nft_ok=false fw_run=false boot_ok=false ipv4_ok=false ipv6_ok=false
 			local intel_run=false intel_n=""
 			local ssh_pw=unknown ssh_pk=unknown ssh_kbd=unknown root_pw=false root_key=false conn_fam=""
-			local rep_on=false key_set=false
-			local line d u j ips warn
+			local line d u warn
 
 			if ! mode="$(proxy_mode)"; then
 				mode=""
@@ -2021,14 +1950,8 @@ tui_data() {
 			fi
 
 			banned_json="$(
-				for j in $JAILS; do
-					ips="$(jail_banned_ips "$j")"
-					if [ -n "$ips" ]; then
-						while IFS= read -r line; do
-							[ -n "$line" ] && printf '%s\t%s\n' "$j" "$line"
-						done <<< "$ips"
-					fi
-				done | jq -R -s 'split("\n") | map(select(length > 0) | split("\t") | {jail: .[0], ip: .[1]})'
+				rustsentinel status --json 2>/dev/null \
+					| jq '[.bans[]? | {jail: .jail, ip: .ip}]' 2>/dev/null
 			)" || banned_json='[]'
 
 			if [ -r "$WHITELIST" ]; then
@@ -2052,9 +1975,6 @@ tui_data() {
 					split("\n") | map(select(length > 0)) | to_entries | map({index: (.key + 1), raw: .value})
 				')" || ssh_keys_json='[]'
 			fi
-
-			[ "$(reporting_state)" = on ] && rep_on=true
-			[ -s "$KEYFILE" ] && key_set=true
 
 			[ -n "$sites_json" ] || sites_json='[]'
 			[ -n "$certs_json" ] || certs_json='[]'
@@ -2087,8 +2007,6 @@ tui_data() {
 				--argjson root_key "$root_key" \
 				--arg ssh_conn_family "$conn_fam" \
 				--arg repo "$ABUSEGUARD_REPO" \
-				--argjson reporting_on "$rep_on" \
-				--argjson report_key_set "$key_set" \
 				'{
 					backend: $backend,
 					backend_error: $backend_error,
@@ -2118,13 +2036,11 @@ tui_data() {
 						ssh_conn_family: $ssh_conn_family,
 						keys: .[7]
 					},
-					repo: $repo,
-					reporting_on: $reporting_on,
-					report_key_set: $report_key_set
+					repo: $repo
 				}'
 			;;
 		logs)
-			local mode="" proxy_json='[]' certbot_json='[]' f2b_json='[]' target=""
+			local mode="" proxy_json='[]' certbot_json='[]' rs_json='[]'
 			mode="$(proxy_mode)" || mode=""
 			case "$mode" in
 				nginx)
@@ -2133,23 +2049,13 @@ tui_data() {
 				caddy)
 					proxy_json="$(journalctl -u caddy -n 80 --no-pager 2>/dev/null | tui_json_lines)" || proxy_json='[]' ;;
 			esac
-			target="$(fail2ban-client get logtarget 2>/dev/null | sed -n '/^[[:space:]]*`-/{ s/^[[:space:]]*`-[[:space:]]*//; s/[[:space:]]*$//; p; q; }')" || true
-			case "${target^^}" in
-				/*)
-					if [ -r "$target" ]; then
-						f2b_json="$(tail -n 80 -- "$target" 2>/dev/null | tui_json_lines)" || f2b_json='[]'
-					else
-						f2b_json="$(journalctl -u fail2ban -n 80 --no-pager 2>/dev/null | tui_json_lines)" || f2b_json='[]'
-					fi ;;
-				*)
-					f2b_json="$(journalctl -u fail2ban -n 80 --no-pager 2>/dev/null | tui_json_lines)" || f2b_json='[]' ;;
-			esac
+			rs_json="$(journalctl -u rustsentinel -n 80 --no-pager 2>/dev/null | tui_json_lines)" || rs_json='[]'
 			[ -n "$proxy_json" ] || proxy_json='[]'
 			[ -n "$certbot_json" ] || certbot_json='[]'
-			[ -n "$f2b_json" ] || f2b_json='[]'
-			printf '%s\n%s\n%s\n' "$proxy_json" "$certbot_json" "$f2b_json" \
+			[ -n "$rs_json" ] || rs_json='[]'
+			printf '%s\n%s\n%s\n' "$proxy_json" "$certbot_json" "$rs_json" \
 			| jq -s --arg backend "$mode" \
-				'{backend: $backend, proxy: .[0], certbot: .[1], fail2ban: .[2]}'
+				'{backend: $backend, proxy: .[0], certbot: .[1], sentinel: .[2]}'
 			;;
 		ruleset)
 			nft -a list ruleset
@@ -2297,10 +2203,10 @@ tui_action() {
 				1) ;;
 				*) echo "无法可靠检查白名单，已取消封禁。"; return 1 ;;
 			esac
-			if fail2ban-client set caddy-rate-local banip "$ip" >/dev/null 2>&1; then
-				echo "已封禁 $ip（caddy-rate-local，90 天）。"
+			if rustsentinel ban "$ip" 90d >/dev/null 2>&1; then
+				echo "已封禁 $ip（manual，90 天）。"
 			else
-				echo "封禁失败（检查 jail 是否启用）。"
+				echo "封禁失败（检查 rustsentinel 是否运行）。"
 				return 1
 			fi
 			;;
@@ -2309,16 +2215,16 @@ tui_action() {
 			ip="$(printf '%s' "$ip" | tr -d '[:space:]')"
 			[ -n "$ip" ] || { echo "IP 不能为空。"; return 1; }
 			wl_valid "$ip" || { echo "IP 格式无效。"; return 1; }
-			if fail2ban-client unban "$ip" >/dev/null 2>&1; then
-				echo "已清除 $ip 的定时行为封禁（所有 jail）。"
+			if rustsentinel unban "$ip" >/dev/null 2>&1; then
+				echo "已清除 $ip 的行为封禁（所有 jail）。"
 			else
 				echo "解封失败，或该 IP 当前未被封禁。"
 				return 1
 			fi
-			"$ENGINE" allowlist-check --ip "$ip" >/dev/null 2>&1 || rc=$?
+			"$ENGINE" allowlist-check --ip "${ip%%/*}" >/dev/null 2>&1 || rc=$?
 			if [ "$rc" = 0 ]; then
 				echo "该 IP 在白名单中；内核情报例外已放行，仍受端口规则限制。"
-			elif nft get element inet "$INTEL_TABLE" block4 '{' "$ip" '}' >/dev/null 2>&1; then
+			elif [[ "$ip" != *:* && "$ip" != */* ]] && nft get element inet "$INTEL_TABLE" block4 '{' "$ip" '}' >/dev/null 2>&1; then
 				echo "注意：$ip 仍在威胁情报名单上，内核仍会拦截。要放行请加入白名单。"
 			fi
 			;;
@@ -2427,37 +2333,6 @@ tui_action() {
 			policy_apply || { echo "策略应用失败；上一次生效的策略保持不变。"; return 1; }
 			echo "威胁情报已同步并应用到内核。"
 			;;
-		flush-report)
-			runuser -u abuseguard -- "$ENGINE" report send-auto
-			;;
-		abuse-key)
-			local k tmp
-			IFS= read -r k || true
-			[ -n "$k" ] || { echo "API Key 不能为空。"; return 1; }
-			tmp="$(mktemp "$CONF_DIR/.abuseipdb-key.XXXXXX")" || { echo "无法创建临时文件。"; return 1; }
-			if printf '%s\n' "$k" > "$tmp" && chown root:abuseguard "$tmp" && chmod 0640 "$tmp" && mv -f -- "$tmp" "$KEYFILE"; then
-				echo "已保存 AbuseIPDB API Key。"
-			else
-				rm -f -- "$tmp"
-				echo "保存 API Key 失败。"
-				return 1
-			fi
-			;;
-		toggle-report)
-			[ -f "$CONFIG" ] || { echo "没有配置文件：$CONFIG"; return 1; }
-			local en newv tmp
-			en="$(jq -r '.abuseipdb.enabled' "$CONFIG" 2>/dev/null)"
-			[ "$en" = "true" ] && newv=false || newv=true
-			tmp="$(mktemp)" || return 1
-			if jq ".abuseipdb.enabled = $newv" "$CONFIG" > "$tmp" && cat "$tmp" > "$CONFIG"; then
-				rm -f -- "$tmp"
-				[ "$newv" = true ] && echo "AbuseIPDB 上报已开启。" || echo "AbuseIPDB 上报已关闭。"
-			else
-				rm -f -- "$tmp"
-				echo "更新配置失败。"
-				return 1
-			fi
-			;;
 		update)
 			local tag f
 			if ! tag="$(latest_release_tag)"; then
@@ -2495,7 +2370,7 @@ tui_action() {
 	esac
 }
 
-# The panel needs root (reads /etc/caddy-abuseguard, drives fail2ban/systemctl).
+# The panel needs root (reads /etc/caddy-abuseguard, drives rustsentinel/systemctl).
 # If launched as a normal user, transparently re-exec under sudo so plain
 # `ag` opens the panel (prompting for a password only if sudo needs one).
 if [ "$(id -u)" != "0" ]; then
