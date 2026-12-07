@@ -323,6 +323,8 @@ fn line_count(path: &Path) -> Option<u64> {
 const DEFAULT_PROBE_MAX_OUTPUT: usize = 256 * 1024;
 // rustsentinel status --json embeds all active bans (up to ~1.5 MiB at max_bans = 10000).
 const SENTINEL_PROBE_MAX_OUTPUT: usize = 4 * 1024 * 1024;
+// nftables 1.0.x caches large threat-intel sets on `list tables`, which can exceed 1.5s on 1-vCPU hosts.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(5000);
 
 fn run_probe(program: &str, args: &[&str]) -> Option<Vec<u8>> {
     let limit = if program == "rustsentinel" {
@@ -330,7 +332,7 @@ fn run_probe(program: &str, args: &[&str]) -> Option<Vec<u8>> {
     } else {
         DEFAULT_PROBE_MAX_OUTPUT
     };
-    bounded_output(program, args, Duration::from_millis(1500), limit)
+    bounded_output(program, args, PROBE_TIMEOUT, limit)
 }
 
 #[cfg(not(target_os = "linux"))]
