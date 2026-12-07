@@ -146,8 +146,11 @@ fn collect<'a>(
             Some("nginx") => query_unit(query, "certbot.timer", true),
             _ => Unit::default(),
         });
-        let table_probe =
-            s.spawn(|| query("nft", &["-j", "list", "tables"]).and_then(|b| parse_tables(&b)));
+        // `-t -j list chains inet` skips caching large set elements (nftables 1.0.x
+        // `list tables` fetches the entire 140k-entry intel set and stalls on slow CPUs).
+        let table_probe = s.spawn(|| {
+            query("nft", &["-t", "-j", "list", "chains", "inet"]).and_then(|b| parse_tables(&b))
+        });
         let sentinel_probe =
             s.spawn(|| query("rustsentinel", &["status", "--json"]).and_then(|b| parse_sentinel(&b)));
 
@@ -255,11 +258,11 @@ fn parse_tables(b: &[u8]) -> Option<(bool, bool)> {
         if row.get("metainfo").is_some() {
             continue;
         }
-        let info = row.get("table")?;
+        let info = row.get("chain")?;
         if info.get("family")?.as_str()? != "inet" {
             continue;
         }
-        match info.get("name")?.as_str()? {
+        match info.get("table")?.as_str()? {
             "caddy_abuseguard" => firewall = true,
             "caddy_abuseguard_intel" => intel = true,
             _ => {}
@@ -432,8 +435,8 @@ mod tests {
 
     #[test]
     fn parses_nft_table_presence_without_matching_other_families() {
-        let both = br#"{"nftables":[{"metainfo":{"json_schema_version":1}},{"table":{"family":"inet","name":"caddy_abuseguard"}},{"table":{"family":"inet","name":"caddy_abuseguard_intel"}}]}"#;
-        let other = br#"{"nftables":[{"table":{"family":"ip","name":"caddy_abuseguard"}},{"table":{"family":"inet","name":"other"}}]}"#;
+        let both = br#"{"nftables":[{"metainfo":{"json_schema_version":1}},{"chain":{"family":"inet","table":"caddy_abuseguard","name":"input"}},{"chain":{"family":"inet","table":"caddy_abuseguard_intel","name":"input"}}]}"#;
+        let other = br#"{"nftables":[{"chain":{"family":"ip","table":"caddy_abuseguard","name":"input"}},{"chain":{"family":"inet","table":"other","name":"input"}}]}"#;
         assert_eq!(parse_tables(both), Some((true, true)));
         assert_eq!(parse_tables(other), Some((false, false)));
         assert_eq!(parse_tables(br#"{"nftables":[]}"#), Some((false, false)));
@@ -474,7 +477,7 @@ mod tests {
                 Some(b"LoadState=loaded\nActiveState=active\n".to_vec()),
             ("systemctl", [.., "certbot.timer"]) =>
                 Some(b"LoadState=loaded\nActiveState=inactive\n".to_vec()),
-            ("nft", _) => Some(br#"{"nftables":[{"table":{"family":"inet","name":"caddy_abuseguard"}}]}"#.to_vec()),
+            ("nft", ["-t", "-j", "list", "chains", "inet"]) => Some(br#"{"nftables":[{"chain":{"family":"inet","table":"caddy_abuseguard","name":"input"}}]}"#.to_vec()),
             ("rustsentinel", ["status", "--json"]) => Some(
                 br#"{"schema_version":1,"state":"ok","active_bans":9,"jails":{"web":4,"sshd":5,"manual":0}}"#.to_vec(),
             ),
