@@ -191,4 +191,16 @@ BIN
 	[ ! -e "$STATE_DIR/reports" ] || fail "legacy reports directory not removed"
 )
 
+# 5. Fallback rustsentinel.service must not declare Before=network-pre.target
+#    (causes a systemd ordering cycle on cloud-init hosts with DefaultDependencies=yes).
+(
+	RS_UNIT="$TMP/fallback.service"
+	write_rustsentinel_unit_fallback
+	if grep -q '^Before=.*network-pre\.target' "$RS_UNIT"; then
+		fail "fallback rustsentinel.service declared Before=network-pre.target"
+	fi
+	grep -q '^After=local-fs\.target network-pre\.target$' "$RS_UNIT" \
+		|| fail "fallback rustsentinel.service missing After=local-fs.target network-pre.target"
+)
+
 echo "rustsentinel installer tests: pass"

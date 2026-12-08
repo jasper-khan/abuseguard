@@ -557,9 +557,7 @@ write_rustsentinel_unit_fallback() {
 	cat > "$RS_UNIT" <<'UNIT'
 [Unit]
 Description=rustsentinel brute-force ban daemon (nftables)
-After=local-fs.target
-Wants=network-pre.target
-Before=network-pre.target
+After=local-fs.target network-pre.target
 Conflicts=shutdown.target
 
 [Service]
