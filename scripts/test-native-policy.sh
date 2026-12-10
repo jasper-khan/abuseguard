@@ -311,6 +311,11 @@ echo 'PASS: feed replacement follows the file; snapshots and lock are root-owned
 
 # --- real RustSentinel daemon: ignore_ips, rollback, and live ban pruning ----
 printf '%s\n%s\n%s\n' "$ALLOW_IP" "$CIDR_IP" "$BLOCK_IP" > "$STATE/intel.txt"
+printf 'none\n' > "$CONF/web-server"
+apply >/dev/null || fail "none-mode apply failed"
+grep -q '^\[jail\.sshd\]' "$RS/config.toml" || fail "none-mode config.toml missing [jail.sshd]"
+if grep -q '^\[jail\.web\]' "$RS/config.toml"; then fail "none-mode config.toml should not include [jail.web]"; fi
+printf 'caddy\n' > "$CONF/web-server"
 apply >/dev/null || fail "pre-rustsentinel apply failed"
 [ "$(stat -c '%U:%G:%a' "$RS/config.toml")" = root:root:644 ] \
 	|| fail "generated rustsentinel config is not root:root 0644"

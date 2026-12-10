@@ -207,7 +207,11 @@ fn run_loop(backend: ShellBackend, version: &'static str) -> io::Result<i32> {
                             drop(terminal);
                             TerminalGuard::leave();
                             let res = backend.run_interactive(&action);
-                            if matches!(action, PendingAction::Update) && matches!(res, Ok(true)) {
+                            if matches!(
+                                action,
+                                PendingAction::Update | PendingAction::InstallProxy { .. }
+                            ) && matches!(res, Ok(true))
+                            {
                                 return Ok(EXIT_REEXEC_PANEL);
                             }
                             if matches!(action, PendingAction::Uninstall)

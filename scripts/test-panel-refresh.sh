@@ -298,6 +298,58 @@ printf '%s\n' "$logs_view" | grep -F -- '-u nginx' >/dev/null
 printf '%s\n' "$logs_view" | grep -F -- '-u certbot' >/dev/null
 if printf '%s\n' "$logs_view" | grep -F -- '-u caddy' >/dev/null; then exit 1; fi
 
+# A none-mode installation must report healthy host protection without a proxy,
+# hide the web jail/proxy logs, refuse site edits, and offer proxy install.
+none_view="$(
+	bash --noprofile --norc -s -- "$PANEL_SOURCE" "$TMP" <<'NONE'
+set -euo pipefail
+source "$1"
+WEB_SERVER_FILE="$2/web-server"
+printf 'none\n' > "$WEB_SERVER_FILE"
+panel_start() { :; }
+panel_sep() { :; }
+panel_option() { printf 'OPT %s %s\n' "$1" "$2"; }
+panel_footer() { :; }
+panel_pause() { :; }
+pause() { :; }
+panel_row() { printf '%s\n' "$1" | sed $'s/\033\\[[0-9;]*m//g'; }
+ENGINE=:
+panel_status_snapshot() {
+	cat <<'JSON'
+{"schema_version":2,"backend":"none","services":{"proxy":null,"sentinel":"active"},"jails":{"sshd":2,"web":null,"manual":0},"banned_total":2,"firewall_table_present":true,"intel_table_present":true}
+JSON
+}
+systemctl() { return 1; }
+journalctl() { printf '%s\n' "$*"; }
+ssh_current_ports() { echo 22; }
+firewall_running() { return 0; }
+intel_table_present() { return 0; }
+header
+printf '%s\n' '=== status ==='
+printf '0\n' | act_status
+printf '%s\n' '=== sites ==='
+printf '0\n' | act_sites
+printf '%s\n' '=== logs ==='
+act_logs
+printf '%s\n' '=== site-add ==='
+if tui_action site-add example.com 127.0.0.1:8080; then exit 1; fi
+NONE
+)"
+none_hdr="${none_view%%=== status ===*}"
+printf '%s\n' "$none_hdr" | grep -F '正常（RustSentinel / 防火墙 / 威胁情报）' >/dev/null
+printf '%s\n' "$none_hdr" | grep -F '未装反代（可补装）' >/dev/null
+none_st="${none_view#*=== status ===}"; none_st="${none_st%%=== sites ===*}"
+printf '%s\n' "$none_st" | grep -F '未安装（仅主机防护）' >/dev/null
+if printf '%s\n' "$none_st" | grep -E '^ +web +' >/dev/null; then exit 1; fi
+none_sites="${none_view#*=== sites ===}"; none_sites="${none_sites%%=== logs ===*}"
+printf '%s\n' "$none_sites" | grep -F '安装 Caddy' >/dev/null
+printf '%s\n' "$none_sites" | grep -F '安装 Nginx' >/dev/null
+none_logs="${none_view#*=== logs ===}"; none_logs="${none_logs%%=== site-add ===*}"
+printf '%s\n' "$none_logs" | grep -F -- '-u rustsentinel' >/dev/null
+if printf '%s\n' "$none_logs" | grep -F '后端选择记录异常' >/dev/null; then exit 1; fi
+none_add="${none_view#*=== site-add ===}"
+printf '%s\n' "$none_add" | grep -F '当前未安装反向代理' >/dev/null
+
 echo "panel refresh, navigation and layout tests passed"
 
 # With a compiled engine, exercise the Caddy menu's generator without touching

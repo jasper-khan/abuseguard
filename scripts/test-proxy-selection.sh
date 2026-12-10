@@ -47,6 +47,7 @@ fixture_paths() {
 	FROM_SOURCE=0
 	PROXY_MODE=""
 	PROXY_MODE_ORIGIN=""
+	PROXY_UPGRADE_FROM_NONE=0
 	mkdir -p "$CONF_DIR" "$STATE_DIR" "$TMP/nginx/conf.d" "$TMP/nginx/snippets" \
 		"$TMP/nginx/sites-available" "$TMP/nginx/sites-enabled" "$TMP/libexec" "$TMP/bin"
 }
@@ -264,5 +265,96 @@ fi
 	"$POLICY_RC" cron start || exit 7
 	[ "$(tail -n 1 "$searched")" = "cron start" ] || exit 8
 ) || fail "a chained policy-rc.d must block nginx and restore the original"
+
+(
+	parse_install_args --proxy=none --from-source
+	[ "$FROM_SOURCE" = 1 ] || exit 1
+	[ "$REQUESTED_PROXY" = none ] || exit 2
+) || fail "--proxy=none --from-source was not accepted"
+
+(
+	reset_fixture
+	REQUESTED_PROXY=none
+	resolve_proxy_mode
+	[ "$PROXY_MODE" = none ] || exit 1
+	[ "$PROXY_UPGRADE_FROM_NONE" = 0 ] || exit 2
+) || fail "fresh --proxy=none should select none"
+
+(
+	reset_fixture
+	printf 'none\n' > "$MODE_FILE"
+	chmod 0644 "$MODE_FILE"
+	resolve_proxy_mode
+	[ "$PROXY_MODE" = none ] || exit 1
+	[ "$PROXY_UPGRADE_FROM_NONE" = 0 ] || exit 2
+) || fail "updates must preserve recorded none mode without flags"
+
+(
+	reset_fixture
+	printf 'none\n' > "$MODE_FILE"
+	chmod 0644 "$MODE_FILE"
+	REQUESTED_PROXY=caddy
+	resolve_proxy_mode
+	[ "$PROXY_MODE" = caddy ] || exit 1
+	[ "$PROXY_UPGRADE_FROM_NONE" = 1 ] || exit 2
+	[ "$PROXY_MODE_ORIGIN" = upgrade_from_none ] || exit 3
+) || fail "none -> caddy one-way upgrade should be allowed"
+
+(
+	reset_fixture
+	printf 'none\n' > "$MODE_FILE"
+	chmod 0644 "$MODE_FILE"
+	REQUESTED_PROXY=nginx
+	resolve_proxy_mode
+	[ "$PROXY_MODE" = nginx ] || exit 1
+	[ "$PROXY_UPGRADE_FROM_NONE" = 1 ] || exit 2
+) || fail "none -> nginx one-way upgrade should be allowed"
+
+(
+	reset_fixture
+	printf 'caddy\n' > "$MODE_FILE"
+	chmod 0644 "$MODE_FILE"
+	REQUESTED_PROXY=none
+	resolve_proxy_mode
+) >/dev/null 2>&1 && fail "downgrading caddy to none must fail"
+
+(
+	reset_fixture
+	printf 'nginx\n' > "$MODE_FILE"
+	chmod 0644 "$MODE_FILE"
+	REQUESTED_PROXY=none
+	resolve_proxy_mode
+) >/dev/null 2>&1 && fail "downgrading nginx to none must fail"
+
+(
+	reset_fixture
+	PROXY_MODE=none
+	proxy_backend_present() { return 0; }
+	preflight_exclusive_proxy
+) || fail "none mode must skip exclusive proxy check"
+
+(
+	reset_fixture
+	PROXY_MODE=caddy
+	PROXY_UPGRADE_FROM_NONE=1
+	ss() { printf 'LISTEN 0 4096 *:443 *:* users:(("sing-box",pid=1234,fd=7))\n'; }
+	preflight_proxy_port_443
+) >/dev/null 2>&1 && fail "port 443 held by another process must block none -> caddy"
+
+(
+	reset_fixture
+	PROXY_MODE=caddy
+	PROXY_UPGRADE_FROM_NONE=1
+	ss() { printf 'LISTEN 0 4096 *:443 *:* users:(("caddy",pid=1234,fd=7))\n'; }
+	preflight_proxy_port_443
+) || fail "port 443 held by target proxy itself should be allowed"
+
+(
+	reset_fixture
+	PROXY_MODE=nginx
+	PROXY_UPGRADE_FROM_NONE=1
+	ss() { :; }
+	preflight_proxy_port_443
+) || fail "free port 443 should allow none -> nginx"
 
 echo "proxy-selection test OK"

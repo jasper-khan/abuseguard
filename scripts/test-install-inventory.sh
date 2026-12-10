@@ -33,6 +33,10 @@ load_uninstall_inventory
 	|| fail 'unexpected valid inventory fields'
 [ "$m_certbot_pkg:$m_certbot_cf_pkg" = '0:0' ] || fail 'wrong Certbot ownership'
 
+export INVENTORY_RESULT='v1|none|verified|1|1|1|0|1|1|1|1|unknown|unknown|unknown|unknown|unknown'
+load_uninstall_inventory
+[ "$MANIFEST_OK:$PROXY_MODE:$m_ag_user" = '1:none:0' ] || fail 'none inventory should verify'
+
 export INVENTORY_RESULT='v1|caddy|unknown|1|1|1|1|1|1|1|1|unknown|unknown|unknown|unknown|unknown'
 load_uninstall_inventory
 [ "$MANIFEST_OK:$PROXY_MODE:$m_caddy_bin" = '0:caddy:1' ] || fail 'legacy inventory should not authorize purge'

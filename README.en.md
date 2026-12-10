@@ -42,9 +42,10 @@ or clone and run:
 ```bash
 git clone https://github.com/jasper-khan/abuseguard
 cd abuseguard
-sudo ./install.sh                 # download the prebuilt engine from the latest release
+sudo ./install.sh                 # download the prebuilt engine from the latest release (default: Caddy)
 sudo ./install.sh --from-source   # or build the Rust engine locally (needs `cargo`)
 sudo ./install.sh --proxy=nginx   # choose Nginx on first install (combines with --from-source)
+sudo ./install.sh --proxy=none    # skip reverse proxy (SSH, firewall, threat intel, and ag panel; add later)
 ```
 
 Default installs and panel updates resolve the latest published GitHub release once, then use its source, configuration, and engine, including when launched from a clone. The staged engine must pass checksum, startup, and target-version checks before replacing the old binary. `--from-source` and `ABUSEGUARD_ENGINE_BIN` continue to use the local source and configuration.
@@ -63,15 +64,16 @@ ag
 >
 > Set `ABUSEGUARD_REPO=you/abuseguard` to install from your own fork.
 
-### Reverse-proxy backend: Caddy or Nginx
+### Reverse-proxy backend: Caddy, Nginx, or none
 
-The first install must choose one reverse-proxy backend. The choice is written to root-owned `/etc/caddy-abuseguard/web-server` (strictly `caddy` or `nginx`; read only, never sourced) and is fixed for the life of that installation:
+On first install you may choose a reverse-proxy backend (Caddy or Nginx) or skip installing one (`none`). The choice is written to root-owned `/etc/caddy-abuseguard/web-server` (strictly `caddy`, `nginx`, or `none`; read only, never sourced):
 
-- Interactive installs ask for Caddy (default, just press Enter) or Nginx. Non-interactive installs default to Caddy; pass `--proxy=nginx` to choose Nginx.
-- `--proxy=caddy|nginx` combines with `--from-source` in either order. Unknown arguments or values fail immediately.
-- Updates do not need and do not read the flag; they always reuse the recorded backend. If an explicit `--proxy` differs from the recorded value, install fails before installing packages or changing the host. An existing install without a backend record (a pre-0.6 machine or broken state) aborts and asks to upgrade to 0.6.2 first, rather than silently installing a backend.
-- There is no switching or migration between backends. To change it, uninstall and reinstall.
-- The installer refuses to coexist with the other reverse proxy: if the other backend's binary, package, or service is present (even inactive), it aborts before changing the host. Remove that backend first.
+- Interactive installs ask for Caddy (default, just press Enter), Nginx, or no reverse proxy (`[3]`, keeping SSH protection, firewall, threat intel, and the `ag` panel). Non-interactive installs default to Caddy; pass `--proxy=nginx` or `--proxy=none` explicitly.
+- `--proxy=caddy|nginx|none` combines with `--from-source` in either order. Unknown arguments or values fail immediately.
+- In `none` mode, Caddy/Nginx/Certbot are not installed and `[jail.web]` / the shadow web analyzer are not enabled; the nftables firewall (including default 443), threat-intel kernel drops, RustSentinel SSH/manual bans, whitelist, and `ag` panel all work normally.
+- When you later need a reverse proxy, a **one-way upgrade** (`none -> caddy` or `none -> nginx`) is supported from the `ag` panel's Sites page or via `sudo ./install.sh --proxy=caddy|nginx`. Before mutating the host, it checks for an opposite proxy and rejects a TCP `443` listener owned by another process; after installing the proxy, `[jail.web]` is enabled automatically while existing firewall/whitelist/intel/SSH settings stay intact.
+- Routine updates do not need and do not read `--proxy`; they always reuse the recorded backend (`none` stays `none`). Once `caddy` or `nginx` is installed, switching between them or downgrading back to `none` is not supported — conflicting `--proxy` flags abort before touching the host. An existing install without a backend record (a pre-0.6 machine or broken state) aborts and asks to upgrade to 0.6.2 first, rather than silently installing a backend.
+- Installing Caddy or Nginx refuses to coexist with the other reverse proxy: if the other backend's binary, package, or service is present (even inactive), it aborts before changing the host. Remove that backend first.
 
 Both backends share the same Rust engine, RustSentinel protection config, nftables allowlist and intel, and `ag` panel. Only the reverse proxy, TLS issuance, and access-log source differ.
 

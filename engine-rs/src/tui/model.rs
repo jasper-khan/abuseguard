@@ -6,6 +6,7 @@ use serde::Deserialize;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettingsAction {
     SyncIntel,
+    InstallProxy(&'static str),
     AddSite,
     DelSite(usize),
     SetCfToken,
@@ -119,21 +120,21 @@ pub enum LogFilter {
 }
 
 impl LogFilter {
-    pub fn options(is_nginx: bool) -> &'static [LogFilter] {
-        if is_nginx {
-            &[
+    pub fn options(backend: Option<&str>) -> &'static [LogFilter] {
+        match backend {
+            Some("nginx") => &[
                 LogFilter::All,
                 LogFilter::Proxy,
                 LogFilter::Certbot,
                 LogFilter::Sentinel,
-            ]
-        } else {
-            &[LogFilter::All, LogFilter::Proxy, LogFilter::Sentinel]
+            ],
+            Some("none") => &[LogFilter::All, LogFilter::Sentinel],
+            _ => &[LogFilter::All, LogFilter::Proxy, LogFilter::Sentinel],
         }
     }
 
-    pub fn next(self, is_nginx: bool) -> Self {
-        let opts = Self::options(is_nginx);
+    pub fn next(self, backend: Option<&str>) -> Self {
+        let opts = Self::options(backend);
         let idx = opts.iter().position(|&f| f == self).unwrap_or(0);
         opts[(idx + 1) % opts.len()]
     }
@@ -419,6 +420,7 @@ pub struct Toast {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingAction {
+    InstallProxy { backend: String },
     SiteAdd { domain: String, upstream: String },
     SiteDel { domain: String },
     SetCfToken { token: String },
@@ -454,6 +456,7 @@ pub enum PendingAction {
 impl PendingAction {
     pub fn busy_label(&self) -> &'static str {
         match self {
+            PendingAction::InstallProxy { .. } => "正在启动反向代理安装...",
             PendingAction::SiteAdd { .. } => "正在添加站点并校验/重载配置...",
             PendingAction::SiteDel { .. } => "正在删除站点并重载配置...",
             PendingAction::SetCfToken { .. } => "正在保存 Cloudflare API Token...",
@@ -481,7 +484,10 @@ impl PendingAction {
     pub fn is_interactive(&self) -> bool {
         matches!(
             self,
-            PendingAction::WhitelistEdit | PendingAction::Update | PendingAction::Uninstall
+            PendingAction::InstallProxy { .. }
+                | PendingAction::WhitelistEdit
+                | PendingAction::Update
+                | PendingAction::Uninstall
         )
     }
 }
@@ -541,10 +547,15 @@ impl App {
         self.effective_backend() == Some("nginx")
     }
 
+    pub fn is_no_proxy(&self) -> bool {
+        self.effective_backend() == Some("none")
+    }
+
     pub fn effective_backend(&self) -> Option<&str> {
         self.snapshot.backend.or_else(|| match self.panel.backend.as_str() {
             "caddy" => Some("caddy"),
             "nginx" => Some("nginx"),
+            "none" => Some("none"),
             _ => None,
         })
     }
@@ -553,6 +564,7 @@ impl App {
         match self.effective_backend() {
             Some("nginx") => "Nginx",
             Some("caddy") => "Caddy",
+            Some("none") => "无反代",
             _ => "后端",
         }
     }
@@ -561,14 +573,14 @@ impl App {
         let mut issues = Vec::new();
         let backend = self.effective_backend();
         let proxy_label = self.backend_label();
-        if backend.is_none() {
-            issues.push("后端状态未知".to_string());
-        } else {
-            match self.snapshot.services.proxy {
+        match backend {
+            None => issues.push("后端状态未知".to_string()),
+            Some("none") => {}
+            Some(_) => match self.snapshot.services.proxy {
                 Some("active") => {}
                 Some(_) => issues.push(format!("{} 未运行", proxy_label)),
                 None => issues.push(format!("{} 状态未知", proxy_label)),
-            }
+            },
         }
         if !self.panel.backend_error.is_empty() {
             issues.push(self.panel.backend_error.clone());
@@ -599,12 +611,14 @@ impl App {
         let mut out = Vec::new();
         match self.log_filter {
             LogFilter::All => {
-                for l in &self.logs.proxy {
-                    out.push((proxy_tag, l.as_str()));
-                }
-                if self.is_nginx() {
-                    for l in &self.logs.certbot {
-                        out.push(("certbot", l.as_str()));
+                if !self.is_no_proxy() {
+                    for l in &self.logs.proxy {
+                        out.push((proxy_tag, l.as_str()));
+                    }
+                    if self.is_nginx() {
+                        for l in &self.logs.certbot {
+                            out.push(("certbot", l.as_str()));
+                        }
                     }
                 }
                 for l in &self.logs.sentinel {
@@ -612,13 +626,17 @@ impl App {
                 }
             }
             LogFilter::Proxy => {
-                for l in &self.logs.proxy {
-                    out.push((proxy_tag, l.as_str()));
+                if !self.is_no_proxy() {
+                    for l in &self.logs.proxy {
+                        out.push((proxy_tag, l.as_str()));
+                    }
                 }
             }
             LogFilter::Certbot => {
-                for l in &self.logs.certbot {
-                    out.push(("certbot", l.as_str()));
+                if self.is_nginx() {
+                    for l in &self.logs.certbot {
+                        out.push(("certbot", l.as_str()));
+                    }
                 }
             }
             LogFilter::Sentinel => {
@@ -631,7 +649,9 @@ impl App {
     }
 
     pub fn clamp_selections(&mut self) {
-        if !self.is_nginx() && self.log_filter == LogFilter::Certbot {
+        if (self.is_no_proxy() && matches!(self.log_filter, LogFilter::Proxy | LogFilter::Certbot))
+            || (!self.is_nginx() && self.log_filter == LogFilter::Certbot)
+        {
             self.log_filter = LogFilter::All;
         }
         let item_count = self
@@ -763,6 +783,37 @@ impl App {
             rows.push(SettingsRow::Note {
                 text: "请重新运行安装器修复；站点操作已停止。".to_string(),
                 tone: RowTone::Muted,
+            });
+            return rows;
+        }
+        if self.is_no_proxy() {
+            rows.push(SettingsRow::Pair {
+                l_label: "代理后端".to_string(),
+                l_value: "未安装（仅主机防护）".to_string(),
+                l_tone: RowTone::Muted,
+                r_label: "证书模式".to_string(),
+                r_value: "安装反代后可用".to_string(),
+                r_tone: RowTone::Muted,
+            });
+            rows.push(SettingsRow::Note {
+                text: "当前仅运行 SSH / 防火墙 / 威胁情报防护。需要反代时可任选其一安装（单向安装，保留现有防火墙与白名单）。".to_string(),
+                tone: RowTone::Muted,
+            });
+            rows.push(SettingsRow::Blank);
+            rows.push(SettingsRow::Section("安装反向代理".to_string()));
+            rows.push(SettingsRow::Item {
+                label: "+ 安装 Caddy".to_string(),
+                detail: String::new(),
+                value: "内置 Cloudflare DNS，支持自动 HTTPS".to_string(),
+                tone: RowTone::Ok,
+                action: SettingsAction::InstallProxy("caddy"),
+            });
+            rows.push(SettingsRow::Item {
+                label: "+ 安装 Nginx".to_string(),
+                detail: String::new(),
+                value: "发行版 Nginx + Certbot Cloudflare DNS-01".to_string(),
+                tone: RowTone::Ok,
+                action: SettingsAction::InstallProxy("nginx"),
             });
             return rows;
         }
@@ -1406,7 +1457,11 @@ impl App {
     pub fn settings_context_hint(&self) -> String {
         if self.tab == Tab::Overview {
             return match self.home_idx {
-                0 => "管理受保护反向代理站点与 Cloudflare DNS-01 证书配置。".to_string(),
+                0 => if self.is_no_proxy() {
+                    "当前未安装反向代理；按 Enter 可随时补装 Caddy 或 Nginx。".to_string()
+                } else {
+                    "管理受保护反向代理站点与 Cloudflare DNS-01 证书配置。".to_string()
+                },
                 1 => "开关 IPv4/IPv6 入站、开放与关闭端口、查看完整 nftables 规则集。".to_string(),
                 2 => "查看并解封 RustSentinel 封禁 IP，手动封禁或管理 IP 白名单。".to_string(),
                 3 => "更换 SSH 监听端口、切换密码/密钥认证策略与管理 root 公钥。".to_string(),
@@ -1429,6 +1484,8 @@ impl App {
 
         match action {
             Some(SettingsAction::SyncIntel) => "按 Enter 立即拉取最新威胁情报并更新内核 nftables 策略。".to_string(),
+            Some(SettingsAction::InstallProxy("nginx")) => "按 Enter 补装发行版 Nginx + Certbot 并自动启用 Web 防护（保留现有配置）。".to_string(),
+            Some(SettingsAction::InstallProxy(_)) => "按 Enter 补装 Caddy（内置 Cloudflare DNS）并自动启用 Web 防护（保留现有配置）。".to_string(),
             Some(SettingsAction::AddSite) => "按 Enter 打开表单添加反向代理域名与上游地址，自动校验并重载。".to_string(),
             Some(SettingsAction::DelSite(_)) => "按 Enter 或 d 删除选中站点（先校验配置并自动重载代理服务）。".to_string(),
             Some(SettingsAction::SetCfToken) => "按 Enter 设置或更新 Cloudflare DNS-01 API Token。".to_string(),
@@ -1610,6 +1667,24 @@ impl App {
     fn exec_settings_action(&mut self, action: SettingsAction) -> CommandEffect {
         match action {
             SettingsAction::SyncIntel => CommandEffect::RunAction(PendingAction::SyncIntel),
+            SettingsAction::InstallProxy(target) => {
+                let label = if target == "nginx" { "Nginx" } else { "Caddy" };
+                self.modal = Some(Modal::Confirm(ConfirmModal {
+                    title: format!("安装 {} 反向代理", label),
+                    lines: vec![
+                        format!("将暂停界面并调用安装器补装 {}，同时启用 RustSentinel Web 防护。", label),
+                        "现有防火墙、白名单、威胁情报与 SSH 配置保持不变。".to_string(),
+                        "提示：安装前会检查 443/tcp 占用与另一反代冲突；装好后不可切换为另一反代。".to_string(),
+                    ],
+                    danger: false,
+                    require_yes: false,
+                    typed: String::new(),
+                    action: PendingAction::InstallProxy {
+                        backend: target.to_string(),
+                    },
+                }));
+                CommandEffect::None
+            }
             SettingsAction::AddSite => {
                 let hint = if self.is_nginx() && self.panel.cf_token_set != Some(true) {
                     "提示：Nginx 模式需先配置 Cloudflare API Token 才能签发 DNS-01 证书。"
@@ -1861,7 +1936,7 @@ impl App {
                 CommandEffect::None
             }
             SettingsAction::CycleLogFilter => {
-                self.log_filter = self.log_filter.next(self.is_nginx());
+                self.log_filter = self.log_filter.next(self.effective_backend());
                 CommandEffect::None
             }
             SettingsAction::ViewLogsModal => {

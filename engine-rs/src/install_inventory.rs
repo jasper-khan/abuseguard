@@ -45,6 +45,7 @@ fn proxy(value: &str) -> Option<&'static str> {
     match value {
         "caddy" => Some("caddy"),
         "nginx" => Some("nginx"),
+        "none" => Some("none"),
         _ => None,
     }
 }
@@ -187,6 +188,12 @@ mod tests {
         }
         assert!(inventory(Some("nginx"), Some(&manifest), None).starts_with("v1|nginx|unknown|"));
         assert!(inventory(None, Some(&manifest), None).starts_with("v1|unknown|unknown|"));
+        let none_manifest = sample("none");
+        assert_eq!(
+            inventory(Some("none\n"), Some(&none_manifest), None),
+            "v1|none|verified|0|0|0|0|0|0|0|0|unknown|unknown|unknown|unknown|unknown"
+        );
+        assert!(inventory(Some("none"), Some(&manifest), None).starts_with("v1|none|unknown|"));
     }
 
     #[cfg(target_os = "linux")]

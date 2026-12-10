@@ -95,6 +95,10 @@ PROXY_MODE=""
 PROXY_MODE_ORIGIN=""
 RECORDED_MODE=""
 FRESH_PROXY=""
+PROXY_UPGRADE_FROM_NONE=0
+FRESH_PROXY_INSTALL=0
+PROXY_UPGRADE_ROLLBACK_DIR=""
+PROXY_UPGRADE_COMMITTED=0
 POLICY_RC_ACTIVE=0
 
 log()  { printf '\033[1;32m[abuseguard]\033[0m %s\n' "$*"; }
@@ -103,10 +107,11 @@ die()  { printf '\033[1;31m[abuseguard]\033[0m %s\n' "$*" >&2; exit 1; }
 
 usage() {
 	cat <<'EOF'
-用法：sudo ./install.sh [--from-source] [--proxy=caddy|nginx]
+用法：sudo ./install.sh [--from-source] [--proxy=caddy|nginx|none]
 
-  --proxy=caddy   使用 Caddy（首次安装默认）
-  --proxy=nginx   使用发行版 Nginx + Certbot Cloudflare DNS（首次安装）
+  --proxy=caddy   使用 Caddy（首次安装默认，或在无反代模式下单向补装）
+  --proxy=nginx   使用发行版 Nginx + Certbot Cloudflare DNS（首次安装或单向补装）
+  --proxy=none    不安装反向代理（保留 SSH、防火墙、威胁情报与 ag 面板，日后可补装）
   --from-source   本地编译 Rust 引擎（可与 --proxy 以任意顺序组合）
 EOF
 }
@@ -116,8 +121,8 @@ die_usage() { printf '\033[1;31m[abuseguard]\033[0m %s\n' "$*" >&2; exit 2; }
 set_requested_proxy() {
 	local value="$1"
 	case "$value" in
-		caddy|nginx) : ;;
-		*) die_usage "无效的 --proxy 值：'$value'（仅支持 caddy 或 nginx）。" ;;
+		caddy|nginx|none) : ;;
+		*) die_usage "无效的 --proxy 值：'$value'（仅支持 caddy、nginx 或 none）。" ;;
 	esac
 	if [ -n "$REQUESTED_PROXY" ] && [ "$REQUESTED_PROXY" != "$value" ]; then
 		die_usage "冲突的 --proxy 参数：$REQUESTED_PROXY / $value。"
@@ -131,7 +136,7 @@ parse_install_args() {
 			--from-source) FROM_SOURCE=1 ;;
 			--proxy=*) set_requested_proxy "${1#--proxy=}" ;;
 			--proxy)
-				[ "$#" -ge 2 ] || die_usage "--proxy 需要 caddy 或 nginx。"
+				[ "$#" -ge 2 ] || die_usage "--proxy 需要 caddy、nginx 或 none。"
 				set_requested_proxy "$2"
 				shift ;;
 			-h|--help) usage; exit 0 ;;
@@ -143,7 +148,7 @@ parse_install_args() {
 }
 
 proxy_mode_valid() {
-	case "${1:-}" in caddy|nginx) return 0 ;; esac
+	case "${1:-}" in caddy|nginx|none) return 0 ;; esac
 	return 1
 }
 
@@ -159,7 +164,7 @@ read_recorded_mode() {
 	mode="$(cat -- "$MODE_FILE" 2>/dev/null)" \
 		|| die "无法读取代理模式记录 $MODE_FILE；安装已中止，未改动系统。"
 	proxy_mode_valid "$mode" \
-		|| die "代理模式记录 $MODE_FILE 内容无效（只允许 caddy 或 nginx）；安装已中止，未改动系统。"
+		|| die "代理模式记录 $MODE_FILE 内容无效（只允许 caddy、nginx 或 none）；安装已中止，未改动系统。"
 	if [ "$(id -u)" = 0 ]; then
 		[ "$(stat -c %u -- "$MODE_FILE" 2>/dev/null)" = 0 ] \
 			|| die "代理模式记录 $MODE_FILE 不是 root 所有；安装已中止，未改动系统。"
@@ -203,19 +208,27 @@ choose_fresh_proxy() {
 		FRESH_PROXY=caddy
 		return 0
 	fi
-	printf '  选择反向代理：[1] Caddy（默认，内置 Cloudflare DNS） [2] Nginx（发行版包 + Certbot）: ' >&2
+	printf '  选择反向代理：[1] Caddy（默认，内置 Cloudflare DNS） [2] Nginx（发行版包 + Certbot） [3] 不安装反代（仅 SSH/防火墙/情报）: ' >&2
 	IFS= read -r choice <&3 || choice=""
 	exec 3<&-
 	case "$choice" in
 		''|1|caddy|Caddy|CADDY) FRESH_PROXY=caddy ;;
 		2|nginx|Nginx|NGINX) FRESH_PROXY=nginx ;;
-		*) die_usage "无效的代理选择：'$choice'（请选择 1 或 2）。" ;;
+		3|none|None|NONE) FRESH_PROXY=none ;;
+		*) die_usage "无效的代理选择：'$choice'（请选择 1、2 或 3）。" ;;
 	esac
 }
 
 # Must run before apt or any host mutation.
 resolve_proxy_mode() {
+	PROXY_UPGRADE_FROM_NONE=0
 	if read_recorded_mode; then
+		if [ "$RECORDED_MODE" = none ] && [ -n "$REQUESTED_PROXY" ] && [ "$REQUESTED_PROXY" != none ]; then
+			PROXY_MODE="$REQUESTED_PROXY"
+			PROXY_MODE_ORIGIN=upgrade_from_none
+			PROXY_UPGRADE_FROM_NONE=1
+			return 0
+		fi
 		PROXY_MODE="$RECORDED_MODE"
 		PROXY_MODE_ORIGIN=recorded
 		if [ -n "$REQUESTED_PROXY" ] && [ "$REQUESTED_PROXY" != "$RECORDED_MODE" ]; then
@@ -315,23 +328,47 @@ proxy_backend_present() {
 # No co-installed reverse proxies: even an inactive opposite backend refuses.
 preflight_exclusive_proxy() {
 	local opposite
+	[ "$PROXY_MODE" != none ] || return 0
 	if [ "$PROXY_MODE" = caddy ]; then opposite=nginx; else opposite=caddy; fi
 	if proxy_backend_present "$opposite"; then
 		die "检测到已安装的 $opposite（二进制/软件包/服务，即使未运行）。AbuseGuard 只使用一种反向代理；请先手动移除 $opposite 后重试。安装未改动系统。"
 	fi
 }
 
+# Adding a proxy to a none-mode host refuses before mutating packages/configs
+# if another process already binds TCP :443.
+preflight_proxy_port_443() {
+	[ "${PROXY_UPGRADE_FROM_NONE:-0}" = 1 ] || return 0
+	command -v ss >/dev/null 2>&1 || return 0
+	local listeners line holder=""
+	listeners="$(ss -H -ltnp 'sport = :443' 2>/dev/null || true)"
+	[ -n "$listeners" ] || return 0
+	while IFS= read -r line; do
+		[ -n "$line" ] || continue
+		case "$line" in
+			*"\"$PROXY_MODE\""*) continue ;;
+		esac
+		holder="$line"
+		break
+	done <<< "$listeners"
+	[ -z "$holder" ] || die "检测到 TCP 443 端口已被其他程序占用（$holder）。请先释放 443/tcp 后再安装 $PROXY_MODE；安装未改动系统。"
+}
+
 write_mode_record() {
-	local tmp
+	local tmp force="${1:-0}"
 	proxy_mode_valid "$PROXY_MODE" || die "内部错误：代理模式 '$PROXY_MODE' 无效；安装未完成。"
-	[ -e "$MODE_FILE" ] && return 0
+	[ "$force" = 1 ] || [ ! -e "$MODE_FILE" ] || return 0
 	install -d -m 0750 "$CONF_DIR" || die "无法创建 $CONF_DIR。"
 	tmp="$(mktemp "$CONF_DIR/.web-server.XXXXXX")" || die "无法创建代理模式记录。"
 	printf '%s\n' "$PROXY_MODE" > "$tmp" || { rm -f -- "$tmp"; die "无法写入代理模式记录。"; }
 	chown root:root "$tmp" || { rm -f -- "$tmp"; die "无法设置代理模式记录所有者。"; }
 	chmod 0644 "$tmp" || { rm -f -- "$tmp"; die "无法设置代理模式记录权限。"; }
 	mv -f -- "$tmp" "$MODE_FILE" || { rm -f -- "$tmp"; die "无法保存代理模式记录。"; }
-	log "已记录反向代理：$PROXY_MODE（$MODE_FILE，之后不可切换）"
+	if [ "$PROXY_MODE" = none ]; then
+		log "已记录反向代理模式：none（$MODE_FILE，后续可单向补装 caddy 或 nginx）"
+	else
+		log "已记录反向代理：$PROXY_MODE（$MODE_FILE，之后不可切换）"
+	fi
 }
 
 record_package_ownership() {
@@ -709,9 +746,13 @@ verify_rustsentinel_ready() {
 		|| die "无法启用 rustsentinel.service。"
 	systemctl restart rustsentinel.service \
 		|| die "rustsentinel.service 启动失败（查看：journalctl -u rustsentinel）。"
+	local jq_check='.daemon == "running" and .state == "ok" and (.jails | has("sshd") and has("web"))'
+	if [ "$PROXY_MODE" = none ]; then
+		jq_check='.daemon == "running" and .state == "ok" and (.jails | has("sshd"))'
+	fi
 	for attempt in {1..25}; do
 		status_json="$("$RS_BIN" --socket "$RS_SOCKET" status --json 2>/dev/null || true)"
-		if [ -n "$status_json" ] && jq -e '.daemon == "running" and .state == "ok" and (.jails | has("sshd") and has("web"))' <<< "$status_json" >/dev/null 2>&1; then
+		if [ -n "$status_json" ] && jq -e "$jq_check" <<< "$status_json" >/dev/null 2>&1; then
 			return 0
 		fi
 		sleep 0.2
@@ -825,8 +866,29 @@ on_install_exit() {
 		[ -z "$ENGINE_BACKUP" ] || rm -f -- "$ENGINE_BACKUP"
 		if declare -F cleanup_rustsentinel_rollback >/dev/null 2>&1; then cleanup_rustsentinel_rollback; fi
 		[ -z "${UNIT_ROLLBACK_DIR:-}" ] || rm -rf -- "$UNIT_ROLLBACK_DIR"
+		[ -z "${PROXY_UPGRADE_ROLLBACK_DIR:-}" ] || rm -rf -- "$PROXY_UPGRADE_ROLLBACK_DIR"
 		if declare -F cleanup_rustsentinel_stage >/dev/null 2>&1; then cleanup_rustsentinel_stage; fi
 		return 0
+	fi
+	if [ "${PROXY_UPGRADE_COMMITTED:-0}" = 1 ] && [ -n "${PROXY_UPGRADE_ROLLBACK_DIR:-}" ]; then
+		if [ -f "$PROXY_UPGRADE_ROLLBACK_DIR/web-server" ]; then
+			cp -a -- "$PROXY_UPGRADE_ROLLBACK_DIR/web-server" "$MODE_FILE" \
+				|| warn "警告：无法恢复原代理模式记录 $MODE_FILE。"
+		fi
+		if [ -f "$PROXY_UPGRADE_ROLLBACK_DIR/install-manifest" ]; then
+			cp -a -- "$PROXY_UPGRADE_ROLLBACK_DIR/install-manifest" "$INSTALL_MANIFEST" \
+				|| warn "警告：无法恢复原安装清单 $INSTALL_MANIFEST。"
+		fi
+		PROXY_UPGRADE_COMMITTED=0
+		rm -rf -- "$PROXY_UPGRADE_ROLLBACK_DIR"
+		PROXY_UPGRADE_ROLLBACK_DIR=""
+		if [ -x "$ENGINE_BIN" ]; then
+			"$ENGINE_BIN" policy-apply >/dev/null 2>&1 \
+				|| warn "警告：回滚后重新应用无反代策略失败，请运行 sudo ag --policy-apply 检查。"
+		fi
+	elif [ -n "${PROXY_UPGRADE_ROLLBACK_DIR:-}" ]; then
+		rm -rf -- "$PROXY_UPGRADE_ROLLBACK_DIR"
+		PROXY_UPGRADE_ROLLBACK_DIR=""
 	fi
 	if [ "$ENGINE_SWAPPED" = 0 ]; then
 		[ -z "$ENGINE_BACKUP" ] || rm -f -- "$ENGINE_BACKUP"
@@ -934,6 +996,10 @@ if [ -n "${ABUSEGUARD_PROXY_CHOICE:-}" ]; then
 fi
 resolve_proxy_mode
 preflight_exclusive_proxy
+preflight_proxy_port_443
+if [ "$UPDATE_MODE" = 0 ] || [ "$PROXY_UPGRADE_FROM_NONE" = 1 ]; then
+	FRESH_PROXY_INSTALL=1
+fi
 # Pass an interactive fresh choice through the release bootstrap unchanged.
 export ABUSEGUARD_PROXY_CHOICE="$PROXY_MODE"
 
@@ -960,10 +1026,13 @@ if [ "$fetch_release" = 1 ] || [ ! -d "$SRC_DIR/engine-rs" ] || [ ! -d "$SRC_DIR
 	tar -xzf "$AG_TMP/repo.tar.gz" -C "$AG_TMP" --strip-components=1 \
 		|| die "自举解压失败。"
 	rm -f "$AG_TMP/repo.tar.gz"
-	# Never hand an nginx request to a release without nginx support.
+	# Never hand an nginx/none request to a release without support.
 	if [ "${PROXY_MODE:-caddy}" = nginx ] \
 		&& { [ ! -f "$AG_TMP/assets/nginx/runtime.sh" ] || ! grep -q -- '--proxy' "$AG_TMP/install.sh"; }; then
 		die "目标版本 $AG_REF 不支持 Nginx 安装（缺少运行时或 --proxy 处理）。请使用 --from-source 或改用 --proxy=caddy。安装未改动系统。"
+	fi
+	if [ "${PROXY_MODE:-caddy}" = none ] && ! grep -q 'caddy|nginx|none' "$AG_TMP/install.sh"; then
+		die "目标版本 $AG_REF 不支持 --proxy=none。请升级到支持无反代模式的版本或使用 --from-source。安装未改动系统。"
 	fi
 	export ABUSEGUARD_REPO ABUSEGUARD_REF
 	# Run (not exec) the unpacked installer so the EXIT trap above still fires
@@ -997,8 +1066,12 @@ esac
 log "目标系统：${PRETTY_NAME:-Debian/Ubuntu}（$ARCH）"
 
 # --- proxy mode record + package ownership (before apt touches the host) -----
-# A failed install keeps the mode record, so a retry cannot switch backends.
-write_mode_record
+# A failed fresh install keeps the mode record, so a retry cannot switch backends.
+# For a one-way upgrade from `none`, defer committing the new mode/manifest until
+# proxy config validation passes so an early failure leaves `none` intact.
+if [ "$PROXY_UPGRADE_FROM_NONE" = 0 ]; then
+	write_mode_record
+fi
 if [ "$PROXY_MODE" = nginx ]; then
 	PRE_NGINX_PKG="$(pkg_preexisting nginx)"
 	PRE_NGINX_ANY=0
@@ -1027,7 +1100,7 @@ if [ "$PROXY_MODE" = caddy ]; then
 	log "正在安装依赖（rsyslog、nftables、logrotate、curl、jq、libcap2-bin）..."
 	apt-get update -qq
 	apt-get install -y -qq rsyslog nftables logrotate curl jq ca-certificates libcap2-bin >/dev/null
-else
+elif [ "$PROXY_MODE" = nginx ]; then
 	log "正在安装依赖（rsyslog、nftables、logrotate、curl、jq、nginx、certbot、certbot-dns-cloudflare）..."
 	apt-get update -qq
 	for pkg in nginx certbot python3-certbot-dns-cloudflare; do
@@ -1042,9 +1115,9 @@ else
 	restore_proxy_autostart
 	# The package may have enabled nginx before our config exists. Keep it from
 	# starting an empty/default site on reboot until the install succeeds. This
-	# applies to a fresh install or a retry before the manifest exists; an
-	# update must not disable an already serving proxy.
-	if [ "$PRE_NGINX_ANY" = 0 ] && [ "$UPDATE_MODE" = 0 ]; then
+	# applies to a fresh install, a retry before the manifest exists, or a
+	# one-way upgrade from none; an update must not disable a serving proxy.
+	if [ "$PRE_NGINX_ANY" = 0 ] && [ "$FRESH_PROXY_INSTALL" = 1 ]; then
 		systemctl disable nginx >/dev/null 2>&1 || true
 	fi
 	# Capability preflight: the distro build must provide what our managed
@@ -1067,12 +1140,16 @@ else
 	[ -f /etc/nginx/nginx.conf ] || die "缺少 /etc/nginx/nginx.conf。"
 	# Only a package we just installed created the distro default site. Disable
 	# it instead of exposing port 80; a pre-existing Nginx keeps its own sites.
-	if [ "$PRE_NGINX_ANY" = 0 ] && [ "$UPDATE_MODE" = 0 ] \
+	if [ "$PRE_NGINX_ANY" = 0 ] && [ "$FRESH_PROXY_INSTALL" = 1 ] \
 		&& { [ -e /etc/nginx/sites-enabled/default ] || [ -L /etc/nginx/sites-enabled/default ]; }; then
 		rm -f -- /etc/nginx/sites-enabled/default
 		log "已禁用发行版默认 80 端口站点（/etc/nginx/sites-enabled/default）"
 	fi
 	nginx -t >/dev/null 2>&1 || die "发行版 Nginx 现有配置预检失败；请先修复后再安装。"
+else
+	log "正在安装依赖（rsyslog、nftables、logrotate、curl、jq；无反代模式）..."
+	apt-get update -qq
+	apt-get install -y -qq rsyslog nftables logrotate curl jq ca-certificates >/dev/null
 fi
 systemctl enable --now rsyslog >/dev/null 2>&1 || die "rsyslog 启动失败（查看：journalctl -u rsyslog）。"
 [ -e /var/log/auth.log ] || install -m 0640 -o root -g adm /dev/null /var/log/auth.log
@@ -1088,6 +1165,10 @@ PRE_CADDYFILE=0;  { [ -e "$CADDYFILE" ] || [ -L "$CADDYFILE" ]; } && PRE_CADDYFI
 PRE_CADDY_ETC=0;  { [ -e "$CADDY_ETC" ] || [ -L "$CADDY_ETC" ]; } && PRE_CADDY_ETC=1 || :
 PRE_LOG_DIR=0;    { [ -e "$LOG_DIR" ] || [ -L "$LOG_DIR" ]; } && PRE_LOG_DIR=1 || :
 PRE_CADDY_LIB=0;  { [ -e /var/lib/caddy ] || [ -L /var/lib/caddy ]; } && PRE_CADDY_LIB=1 || :
+if [ "$PROXY_UPGRADE_FROM_NONE" = 1 ] && [ -f "$INSTALL_MANIFEST" ] && [ ! -L "$INSTALL_MANIFEST" ]; then
+	orig_ag_user="$(sed -n 's/^abuseguard_user_preexisting=//p' "$INSTALL_MANIFEST" 2>/dev/null | head -n 1)"
+	case "$orig_ag_user" in 0|1) PRE_AG_USER="$orig_ag_user" ;; esac
+fi
 
 # Keep the first observation across retries, before creating accounts/paths.
 # Never promote a legacy record from the service-writable state directory:
@@ -1225,7 +1306,7 @@ repair_caddy_log_permissions() {
 # setgid `caddy:abuseguard` ownership on $LOG_DIR instead.
 if [ "$PROXY_MODE" = caddy ]; then
 	ensure_abuseguard_not_in_caddy_group
-elif getent group adm >/dev/null 2>&1; then
+elif [ "$PROXY_MODE" = nginx ] && getent group adm >/dev/null 2>&1; then
 	usermod -aG adm abuseguard >/dev/null 2>&1 || warn "警告：无法将 abuseguard 加入 adm 日志读组。"
 fi
 
@@ -1868,8 +1949,10 @@ migrate_caddy_sites "$caddy_migration_source"
 # repair ownership/mode to caddy:abuseguard 0640 (matching setgid $LOG_DIR)
 # without truncating an existing log or following symlinks/hardlinks.
 repair_caddy_log_permissions "$LOG_DIR" all
-else
+elif [ "$PROXY_MODE" = nginx ]; then
 	setup_nginx_proxy
+else
+	log "无反代模式：跳过 Caddy / Nginx 安装与站点配置"
 fi
 
 
@@ -1883,7 +1966,9 @@ install -m 0644 "$SRC_DIR/assets/systemd/caddy-abuseguard-cloudflare.timer"   /e
 stage_panel
 
 # --- optional interactive setup ----------------------------------------------
-if [ "$UPDATE_MODE" = 1 ]; then
+if [ "$PROXY_MODE" = none ]; then
+	:
+elif [ "$UPDATE_MODE" = 1 ] && [ "$PROXY_UPGRADE_FROM_NONE" = 0 ]; then
 	log "更新模式：保留现有 Cloudflare token，跳过密钥询问"
 elif [ -z "${ABUSEGUARD_NONINTERACTIVE:-}" ] && { exec 3</dev/tty; } 2>/dev/null; then
 	echo
@@ -1917,9 +2002,45 @@ fi
 if [ "$PROXY_MODE" = caddy ]; then
 	log "正在校验 Caddyfile"
 	validate_caddyfile "$CADDYFILE" >/dev/null || die "Caddyfile 校验失败。"
-else
+elif [ "$PROXY_MODE" = nginx ]; then
 	log "正在校验 Nginx 配置"
 	nginx_validate || die "Nginx 配置校验失败。"
+fi
+if [ "$PROXY_UPGRADE_FROM_NONE" = 1 ]; then
+	PROXY_UPGRADE_ROLLBACK_DIR="$(mktemp -d)" || die "无法创建反代升级回滚目录。"
+	cp -a -- "$MODE_FILE" "$PROXY_UPGRADE_ROLLBACK_DIR/web-server" \
+		|| die "无法备份原代理模式记录。"
+	if [ -f "$INSTALL_MANIFEST" ] && [ ! -L "$INSTALL_MANIFEST" ]; then
+		cp -a -- "$INSTALL_MANIFEST" "$PROXY_UPGRADE_ROLLBACK_DIR/install-manifest" \
+			|| die "无法备份原安装清单。"
+	fi
+	PROXY_UPGRADE_COMMITTED=1
+	write_mode_record 1
+	manifest_dir_mode="$(stat -c '%a' -- "$CONF_DIR" 2>/dev/null || true)"
+	if [ -d "$CONF_DIR" ] && [ ! -L "$CONF_DIR" ] && [ -O "$CONF_DIR" ] \
+		&& [[ "$manifest_dir_mode" =~ ^[0-7]{3,4}$ ]] && (( (8#$manifest_dir_mode & 8#022) == 0 )); then
+		manifest_tmp="$(mktemp "$CONF_DIR/.install-manifest.XXXXXX")" || die "无法更新安装清单。"
+		if ! (
+			cat > "$manifest_tmp" <<EOF || exit 1
+version=1
+web_server=$PROXY_MODE
+caddy_bin_preexisting=$PRE_CADDY_BIN
+caddy_service_preexisting=$PRE_CADDY_SVC
+caddy_user_preexisting=$PRE_CADDY_USER
+abuseguard_user_preexisting=$PRE_AG_USER
+caddyfile_preexisting=$PRE_CADDYFILE
+caddy_etc_preexisting=$PRE_CADDY_ETC
+log_dir_preexisting=$PRE_LOG_DIR
+caddy_lib_preexisting=$PRE_CADDY_LIB
+EOF
+			chown root:root "$manifest_tmp" && chmod 0640 "$manifest_tmp" \
+				&& mv -f -- "$manifest_tmp" "$INSTALL_MANIFEST"
+		); then
+			rm -f -- "$manifest_tmp"
+			die "无法保存升级后的安装清单。"
+		fi
+		log "已更新安装清单（web_server=$PROXY_MODE）"
+	fi
 fi
 commit_rustsentinel
 commit_engine
@@ -1955,7 +2076,7 @@ log "正在启用并启动服务"
 if [ "$PROXY_MODE" = caddy ]; then
 	systemctl enable caddy >/dev/null 2>&1 || true
 	systemctl reload caddy >/dev/null 2>&1 || systemctl restart caddy || die "caddy 启动失败（查看：journalctl -u caddy）"
-else
+elif [ "$PROXY_MODE" = nginx ]; then
 	if systemctl is-active --quiet nginx; then
 		nginx_reload || die "Nginx 重载失败（查看：journalctl -u nginx）；安装未完成。"
 	else
@@ -1976,21 +2097,43 @@ ENGINE_BACKUP=""
 cleanup_rustsentinel_rollback
 [ -z "$UNIT_ROLLBACK_DIR" ] || rm -rf -- "$UNIT_ROLLBACK_DIR"
 UNIT_ROLLBACK_DIR=""
+[ -z "$PROXY_UPGRADE_ROLLBACK_DIR" ] || rm -rf -- "$PROXY_UPGRADE_ROLLBACK_DIR"
+PROXY_UPGRADE_ROLLBACK_DIR=""
+PROXY_UPGRADE_COMMITTED=0
 cleanup_rustsentinel_stage
 systemctl enable caddy-abuseguard-sync.timer >/dev/null 2>&1 || true
 systemctl restart caddy-abuseguard-sync.timer >/dev/null 2>&1 || true
 if systemctl is-active --quiet caddy-abuseguard-cloudflare.timer 2>/dev/null; then
 	systemctl restart caddy-abuseguard-cloudflare.timer >/dev/null 2>&1 || true
 fi
-if ! systemctl enable --now caddy-abuseguard-analyze.service >/dev/null 2>&1 \
-	|| ! systemctl restart caddy-abuseguard-analyze.service >/dev/null 2>&1; then
-	warn "警告：caddy-abuseguard-analyze.service（Shadow 行为分析器）未能正常启动（查看：journalctl -u caddy-abuseguard-analyze）。"
+if [ "$PROXY_MODE" != none ]; then
+	if ! systemctl enable --now caddy-abuseguard-analyze.service >/dev/null 2>&1 \
+		|| ! systemctl restart caddy-abuseguard-analyze.service >/dev/null 2>&1; then
+		warn "警告：caddy-abuseguard-analyze.service（Shadow 行为分析器）未能正常启动（查看：journalctl -u caddy-abuseguard-analyze）。"
+	fi
+else
+	systemctl disable --now caddy-abuseguard-analyze.service >/dev/null 2>&1 || true
 fi
 
 log "AbuseGuard 安装完成。"
-log "已启用 RustSentinel（Web + SSH 指数退避封禁、IPv6 /64，全端口拦截）与第三方威胁情报内核拦截。"
-log "外部修改白名单后运行：sudo ag --policy-apply"
-if [ "$PROXY_MODE" = caddy ]; then
+if [ "$PROXY_MODE" = none ]; then
+	log "已启用 RustSentinel（SSH 指数退避封禁、IPv6 /64，全端口拦截）、nftables 防火墙与第三方威胁情报内核拦截（未安装反向代理）。"
+	log "外部修改白名单后运行：sudo ag --policy-apply"
+cat <<EOF
+
+  文件位置：
+    白名单:       $CONF_DIR/whitelist
+    配置:         $CONF_DIR/config.json
+    防火墙规则:   $CONF_DIR/firewall.nft（开机恢复）
+    情报快照:     $CONF_DIR/intel.nft（开机恢复）
+
+  如需日后启用反向代理，请在 ag 面板「站点与证书」中直接安装 Caddy 或 Nginx，
+  或运行：sudo ./install.sh --proxy=caddy（或 --proxy=nginx）。
+
+EOF
+elif [ "$PROXY_MODE" = caddy ]; then
+	log "已启用 RustSentinel（Web + SSH 指数退避封禁、IPv6 /64，全端口拦截）与第三方威胁情报内核拦截。"
+	log "外部修改白名单后运行：sudo ag --policy-apply"
 cat <<EOF
 
   文件位置：
@@ -2008,6 +2151,8 @@ cat <<EOF
 
 EOF
 else
+	log "已启用 RustSentinel（Web + SSH 指数退避封禁、IPv6 /64，全端口拦截）与第三方威胁情报内核拦截。"
+	log "外部修改白名单后运行：sudo ag --policy-apply"
 	nginx_token_state="未设置（添加站点前请在 ag 中设置 Cloudflare token）"
 	if nginx_token_is_set; then
 		nginx_token_state="已设置（$AG_NGINX_CF_CREDENTIALS，root:root 0600）"

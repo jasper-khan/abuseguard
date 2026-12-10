@@ -104,14 +104,14 @@ caddy_restart_active() {
 	[ "$(systemctl is-active caddy 2>/dev/null)" = active ]
 }
 
-# 已记录的反向后端：caddy 或 nginx。记录缺失或损坏时返回失败，调用方必须停止
+# 已记录的反向后端：caddy、nginx 或 none。记录缺失或损坏时返回失败，调用方必须停止
 # 操作而不是静默回退到另一个后端。
 proxy_mode() {
 	local mode
 	[ -f "$WEB_SERVER_FILE" ] || return 1
 	mode="$(cat -- "$WEB_SERVER_FILE" 2>/dev/null)" || return 1
 	case "$mode" in
-		caddy|nginx) printf '%s' "$mode" ;;
+		caddy|nginx|none) printf '%s' "$mode" ;;
 		*) return 1 ;;
 	esac
 }
@@ -261,7 +261,7 @@ header() {
 	local firewall_ok intel_ok issue_text='' protect_value intel_note applied_note site_data
 	snapshot="$(panel_status_snapshot)" || snapshot='{}'
 	mode="$(panel_status_value "$snapshot" '.backend')"
-	case "$mode" in nginx) proxy_label=Nginx ;; caddy) proxy_label=Caddy ;; *) proxy_label='后端' ;; esac
+	case "$mode" in nginx) proxy_label=Nginx ;; caddy) proxy_label=Caddy ;; none) proxy_label='无反代' ;; *) proxy_label='后端' ;; esac
 	proxy_state="$(panel_status_value "$snapshot" '.services.proxy')"
 	rs="$(panel_status_value "$snapshot" '.services.sentinel')"
 	intel="$(panel_status_value "$snapshot" '.intel.local_entries')"
@@ -276,15 +276,20 @@ header() {
 	[ -n "$ssh_ports" ] || ssh_ports="未知"
 	ssh_ports="${ssh_ports//$'
 '/ }"
-	sites=未知
-	if site_data="$(sites_lines 2>/dev/null)"; then
-		if [ -z "$site_data" ]; then sites=0
-		else sites="$(printf '%s
+	if [ "$mode" = none ]; then
+		sites='未装反代（可补装）'
+	else
+		sites=未知
+		if site_data="$(sites_lines 2>/dev/null)"; then
+			if [ -z "$site_data" ]; then sites=0
+			else sites="$(printf '%s
 ' "$site_data" | wc -l | tr -d ' ')"
+			fi
 		fi
 	fi
 
 	if [ -z "$mode" ]; then issue_text='后端状态未知'
+	elif [ "$mode" = none ]; then :
 	elif [ -z "$proxy_state" ]; then issue_text="$proxy_label 状态未知"
 	elif [ "$proxy_state" != active ]; then issue_text="$proxy_label 未运行"
 	elif [ "$mode" = nginx ] && ! nginx_runtime_load >/dev/null 2>&1; then issue_text='Nginx 辅助脚本缺失'
@@ -302,7 +307,11 @@ header() {
 		if [ "$intel_ok" = false ]; then issue_text+='情报策略未应用'; else issue_text+='情报策略状态未知'; fi
 	fi
 	if [ -z "$issue_text" ]; then
-		protect_value="${C_G}正常${C_0}（${proxy_label} / RustSentinel / 防火墙）"
+		if [ "$mode" = none ]; then
+			protect_value="${C_G}正常${C_0}（RustSentinel / 防火墙 / 威胁情报）"
+		else
+			protect_value="${C_G}正常${C_0}（${proxy_label} / RustSentinel / 防火墙）"
+		fi
 	else
 		protect_value="${C_Y}需要检查${C_0}（${issue_text}）"
 	fi
@@ -343,7 +352,11 @@ act_status() {
 	proxy_svc="${mode:-后端}"
 	panel_start "运行概览"
 	panel_row " ${C_D}服务${C_0}"
-	panel_row " $(panel_pad "$proxy_svc" 24)$(panel_service_state "$(panel_status_value "$snapshot" '.services.proxy')")"
+	if [ "$mode" = none ]; then
+		panel_row " $(panel_pad '反向代理' 24)${C_D}未安装（仅主机防护）${C_0}"
+	else
+		panel_row " $(panel_pad "$proxy_svc" 24)$(panel_service_state "$(panel_status_value "$snapshot" '.services.proxy')")"
+	fi
 	panel_row " $(panel_pad rustsentinel 24)$(panel_service_state "$(panel_status_value "$snapshot" '.services.sentinel')")"
 	timers=(sync)
 	[ "$mode" != nginx ] || timers+=(certbot)
@@ -361,7 +374,9 @@ act_status() {
 	done
 	panel_sep
 	panel_row " ${C_D}站点${C_0}"
-	if [ -n "$(sites_lines 2>/dev/null)" ]; then
+	if [ "$mode" = none ]; then
+		panel_row " 未安装反向代理，可从首页「站点与证书」按需安装 Caddy 或 Nginx。"
+	elif [ -n "$(sites_lines 2>/dev/null)" ]; then
 		while IFS=$'\t' read -r d u; do
 			[ -n "$d" ] && panel_row " $(panel_pad "$d" 24)${C_D}→${C_0} $u"
 		done < <(sites_lines 2>/dev/null)
@@ -388,6 +403,7 @@ act_status() {
 	panel_sep
 	panel_row " ${C_D}封禁${C_0}"
 	for j in $JAILS; do
+		[ "$mode" = none ] && [ "$j" = web ] && continue
 		n="$(panel_status_value "$snapshot" ".jails[\"$j\"]")"
 		if [ -n "$n" ]; then
 			printf -v st ' %-24s%7s' "$j" "$n"
@@ -1497,6 +1513,7 @@ act_ssh() {
 cf_is_set() {
 	local mode
 	mode="$(proxy_mode)" || return 1
+	[ "$mode" != none ] || return 1
 	if [ "$mode" = nginx ]; then
 		nginx_runtime_load >/dev/null 2>&1 || return 1
 		nginx_token_is_set
@@ -1514,6 +1531,7 @@ hostport_valid() { local h="${1%:*}" p="${1##*:}"; [ "$1" != "$h" ] && [ -n "$h"
 sites_lines() {
 	local f base up mode
 	mode="$(proxy_mode)" || return 1
+	[ "$mode" != none ] || return 0
 	if [ "$mode" = nginx ]; then
 		nginx_runtime_load >/dev/null 2>&1 || return 1
 		nginx_sites_lines
@@ -1527,6 +1545,50 @@ sites_lines() {
 	done
 }
 
+# 从无反代（none）单向补装 Caddy 或 Nginx，复用 install.sh，不维护第二套安装逻辑。
+act_install_proxy() {
+	local target="${1:-}" cur tag f
+	case "$target" in
+		caddy|nginx) ;;
+		*) echo "无效的反代类型：'$target'（仅支持 caddy 或 nginx）。" >&2; return 1 ;;
+	esac
+	if ! cur="$(proxy_mode)"; then
+		echo "后端选择记录异常：$WEB_SERVER_FILE" >&2
+		return 1
+	fi
+	if [ "$cur" != none ]; then
+		echo "当前已安装反向代理（$cur），不支持切换。" >&2
+		return 1
+	fi
+	if [ -n "${ABUSEGUARD_INSTALL_SCRIPT:-}" ] && [ -r "$ABUSEGUARD_INSTALL_SCRIPT" ]; then
+		echo "正在使用本地安装器补装 $target..."
+		ABUSEGUARD_REPO="$ABUSEGUARD_REPO" ABUSEGUARD_NONINTERACTIVE=1 \
+			bash "$ABUSEGUARD_INSTALL_SCRIPT" --proxy="$target"
+		return $?
+	fi
+	if ! tag="$(latest_release_tag)"; then
+		echo "无法解析最新 release（需要能直连 github.com）。" >&2
+		return 1
+	fi
+	f="$(mktemp "${TMPDIR:-/tmp}/abuseguard-install.XXXXXX")" || { echo "无法创建临时文件。" >&2; return 1; }
+	echo "正在从 $ABUSEGUARD_REPO $tag 拉取安装器并补装 $target..."
+	if ! $AG_CURL -o "$f" "https://raw.githubusercontent.com/$ABUSEGUARD_REPO/$tag/install.sh"; then
+		rm -f -- "$f"
+		echo "无法获取 $tag 的 install.sh（GitHub 直连失败）。" >&2
+		return 1
+	fi
+	if ABUSEGUARD_REPO="$ABUSEGUARD_REPO" ABUSEGUARD_RELEASE_TAG="$tag" \
+		ABUSEGUARD_NONINTERACTIVE=1 bash "$f" --proxy="$target"; then
+		rm -f -- "$f"
+		echo "反向代理（$target）安装完成，正在重新加载控制面板..."
+		return 0
+	else
+		rm -f -- "$f"
+		echo "反向代理（$target）安装失败。" >&2
+		return 1
+	fi
+}
+
 act_sites() {
 	local choice dom t hp up tls num target out d u mode
 	local -a doms
@@ -1537,6 +1599,28 @@ act_sites() {
 			panel_row " 请重新运行安装器修复；站点操作已停止，不会修改任何配置。"
 			pause
 			return 1
+		fi
+		if [ "$mode" = none ]; then
+			panel_row " 当前未安装反向代理（仅启用 SSH / 防火墙 / 威胁情报防护）。"
+			panel_row " 如需反向代理，可选择安装以下任一后端（单向安装，保留现有配置）："
+			panel_sep
+			panel_option 1 "安装 Caddy（内置 Cloudflare DNS，支持自动 HTTPS）"
+			panel_option 2 "安装 Nginx（发行版包 + Certbot Cloudflare DNS-01）"
+			panel_footer "返回首页"
+			read -r -p "  请输入选项 [0-2]（回车返回）: " choice || return
+			case "$choice" in
+				1)
+					panel_title "站点与证书 / 安装 Caddy"
+					if act_install_proxy caddy; then exec /usr/local/bin/ag --classic; fi
+					pause ;;
+				2)
+					panel_title "站点与证书 / 安装 Nginx"
+					if act_install_proxy nginx; then exec /usr/local/bin/ag --classic; fi
+					pause ;;
+				''|0) return ;;
+				*) echo "请输入 0–2 之间的菜单编号。"; pause ;;
+			esac
+			continue
 		fi
 		if [ "$mode" = nginx ] && ! nginx_runtime_load; then
 			panel_row " ${C_R}Nginx 辅助脚本不可用，站点操作已停止。${C_0}"
@@ -1696,6 +1780,11 @@ act_cftoken() {
 		pause
 		return 1
 	fi
+	if [ "$mode" = none ]; then
+		echo "当前未安装反向代理，请先在「站点与证书」安装 Caddy 或 Nginx。" >&2
+		pause
+		return 1
+	fi
 	if [ "$mode" = nginx ]; then
 		if ! nginx_runtime_load; then
 			pause
@@ -1758,6 +1847,7 @@ act_logs() {
 			echo "-- certbot（最近 20 条）--"; journalctl -u certbot -n 20 --no-pager 2>/dev/null ;;
 		caddy)
 			echo "-- caddy（最近 20 条）--"; journalctl -u caddy -n 20 --no-pager 2>/dev/null ;;
+		none) ;;
 		*) echo "后端选择记录异常，未读取反向代理日志。" ;;
 	esac
 	echo "-- rustsentinel（最近 20 条）--"
@@ -2072,6 +2162,14 @@ tui_action() {
 	local verb="${1:-}"
 	shift || true
 	case "$verb" in
+		install-proxy)
+			local target="${1:-}"
+			if ! act_install_proxy "$target"; then
+				pause
+				return 1
+			fi
+			return 0
+			;;
 		site-add)
 			local dom="${1:-}" up="${2:-}" mode out tls d
 			dom="$(printf '%s' "$dom" | tr -d '[:space:]')"
@@ -2079,6 +2177,7 @@ tui_action() {
 			domain_valid "$dom" || { echo "域名格式无效。"; return 1; }
 			hostport_valid "$up" || { echo "上游 IP:端口 格式无效。"; return 1; }
 			mode="$(proxy_mode)" || { echo "后端选择记录异常：$WEB_SERVER_FILE"; return 1; }
+			[ "$mode" != none ] || { echo "当前未安装反向代理；请先在「站点与证书」安装 Caddy 或 Nginx。"; return 1; }
 			if [ "$mode" = nginx ]; then
 				nginx_runtime_load || return 1
 				while IFS=$'\t' read -r d _; do
@@ -2127,6 +2226,7 @@ tui_action() {
 			local target="${1:-}" mode out
 			[ -n "$target" ] || { echo "未指定域名。"; return 1; }
 			mode="$(proxy_mode)" || { echo "后端选择记录异常：$WEB_SERVER_FILE"; return 1; }
+			[ "$mode" != none ] || { echo "当前未安装反向代理；请先在「站点与证书」安装 Caddy 或 Nginx。"; return 1; }
 			if [ "$mode" = nginx ]; then
 				nginx_runtime_load || return 1
 				if out="$(nginx_delete_site "$target" 2>&1)"; then

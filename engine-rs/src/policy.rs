@@ -183,6 +183,7 @@ fn read_backend(path: &str) -> Result<Option<&'static str>, String> {
         Ok(s) => match s.trim() {
             "caddy" => Ok(Some("caddy")),
             "nginx" => Ok(Some("nginx")),
+            "none" => Ok(None),
             other => Err(format!("无效的反代后端记录 {}：{:?}", path, other)),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -814,6 +815,23 @@ mod tests {
         ] {
             assert!(nginx.contains(want), "nginx config missing {:?}:\n{}", want, nginx);
         }
+
+        let none = String::from_utf8(render_rustsentinel_config(
+            &allow,
+            None,
+            &SshSource::Journal("ssh.service".to_string()),
+            None,
+        ))
+        .unwrap();
+        assert!(none.contains("[jail.sshd]\n"));
+        assert!(!none.contains("[jail.web]"));
+
+        let dir = crate::testutil::TempDir::new("policy-backend");
+        let mode_path = dir.path().join("web-server");
+        std::fs::write(&mode_path, "none\n").unwrap();
+        assert_eq!(read_backend(mode_path.to_str().unwrap()).unwrap(), None);
+        std::fs::write(&mode_path, "bogus\n").unwrap();
+        assert!(read_backend(mode_path.to_str().unwrap()).is_err());
     }
 
     #[test]

@@ -121,7 +121,7 @@ load_uninstall_inventory() {
 		&& [ -O "$ENGINE_BIN" ] || return 0
 	row="$("$ENGINE_BIN" install-inventory inspect "$MODE_FILE" "$MANIFEST" "$PACKAGE_RECORD" 2>/dev/null)" \
 		|| return 0
-	schema="^v1\|(caddy|nginx|unknown)\|(verified|unknown)(\|$bit){8}(\|$pkg){5}$"
+	schema="^v1\|(caddy|nginx|none|unknown)\|(verified|unknown)(\|$bit){8}(\|$pkg){5}$"
 	[[ "$row" =~ $schema ]] || return 0
 	local revision manifest_status
 	IFS='|' read -r revision PROXY_MODE manifest_status \
@@ -235,8 +235,13 @@ if [ -z "$MODE" ]; then
 		MODE=conservative
 	else
 		echo "卸载模式："
-		echo "  [1] 保守卸载：删 AbuseGuard，保留反向代理和你的站点"
-		echo "  [2] 彻底卸载：连 AbuseGuard 安装的代理/账户/配置一起删（按安装清单，不动你原有的）"
+		if [ "$PROXY_MODE" = none ]; then
+			echo "  [1] 保守卸载：删 AbuseGuard 核心，保留配置与白名单"
+			echo "  [2] 彻底卸载：连配置、状态目录与 abuseguard 账户一起删除"
+		else
+			echo "  [1] 保守卸载：删 AbuseGuard，保留反向代理和你的站点"
+			echo "  [2] 彻底卸载：连 AbuseGuard 安装的代理/账户/配置一起删（按安装清单，不动你原有的）"
+		fi
 		echo "  [0] 取消"
 		read -r -p "请选择: " a <&3; exec 3<&-
 		case "$a" in 1) MODE=conservative ;; 2) MODE=thorough ;; *) echo "已取消"; exit 0 ;; esac
@@ -276,14 +281,22 @@ fi
 # --- confirm -----------------------------------------------------------------
 if [ "$YES" != 1 ] && [ "$DRY" != 1 ]; then
 	echo
-	echo "即将执行：$([ "$MODE" = thorough ] && echo '彻底卸载' || echo '保守卸载')；面板站点：$([ "$KEEP_SITES" = drop ] && echo '删除' || echo '保留反代')"
-	if [ "$MODE" = thorough ] && [ "$PROXY_MODE" = caddy ]; then
-		[ "$m_caddy_bin" = 0 ]  && echo "  · 将删除 Caddy 二进制（AbuseGuard 安装的）" || echo "  · 保留 Caddy 二进制（你原有的）"
-		[ "$m_caddy_user" = 0 ] && echo "  · 将删除 caddy 账户" || echo "  · 保留 caddy 账户（你原有的）"
-		echo "  · 将删除 AbuseGuard 的配置/状态目录"
-		[ "$m_log_dir" = 0 ]  && echo "  · 将删除 $LOG_DIR（AbuseGuard 创建的）" || echo "  · 保留 $LOG_DIR（你原有的日志目录，只删 AbuseGuard 自己的日志文件）"
-	elif [ "$MODE" = thorough ]; then
-		echo "  · 保留 Nginx/Certbot 及其续期与站点配置（若保留站点）"
+	if [ "$PROXY_MODE" = none ]; then
+		echo "即将执行：$([ "$MODE" = thorough ] && echo '彻底卸载' || echo '保守卸载')（无反代模式）"
+		if [ "$MODE" = thorough ]; then
+			[ "$m_ag_user" = 0 ] && echo "  · 将删除 abuseguard 账户" || echo "  · 保留 abuseguard 账户（你原有的）"
+			echo "  · 将删除 AbuseGuard 的配置/状态目录（不影响任何反代）"
+		fi
+	else
+		echo "即将执行：$([ "$MODE" = thorough ] && echo '彻底卸载' || echo '保守卸载')；面板站点：$([ "$KEEP_SITES" = drop ] && echo '删除' || echo '保留反代')"
+		if [ "$MODE" = thorough ] && [ "$PROXY_MODE" = caddy ]; then
+			[ "$m_caddy_bin" = 0 ]  && echo "  · 将删除 Caddy 二进制（AbuseGuard 安装的）" || echo "  · 保留 Caddy 二进制（你原有的）"
+			[ "$m_caddy_user" = 0 ] && echo "  · 将删除 caddy 账户" || echo "  · 保留 caddy 账户（你原有的）"
+			echo "  · 将删除 AbuseGuard 的配置/状态目录"
+			[ "$m_log_dir" = 0 ]  && echo "  · 将删除 $LOG_DIR（AbuseGuard 创建的）" || echo "  · 保留 $LOG_DIR（你原有的日志目录，只删 AbuseGuard 自己的日志文件）"
+		elif [ "$MODE" = thorough ]; then
+			echo "  · 保留 Nginx/Certbot 及其续期与站点配置（若保留站点）"
+		fi
 	fi
 	c=n; have_tty && { read -r -p "确认继续? [y/N] " c <&3; exec 3<&-; }
 	case "$c" in y|Y|yes|YES) : ;; *) echo "已取消"; exit 0 ;; esac
@@ -606,12 +619,19 @@ elif [ "$MODE" = thorough ] && [ "$PROXY_MODE" = nginx ]; then
 	fi
 	remove_owned_tree "$STATE_DIR" || exit 1
 	log "彻底卸载完成（Nginx 模式：仅删除本次安装且已不再使用的部分）。"
+elif [ "$MODE" = thorough ] && [ "$PROXY_MODE" = none ]; then
+	[ "$m_ag_user" = 0 ] && run "userdel abuseguard >/dev/null 2>&1 || true"
+	remove_owned_tree "$CONF_DIR" || exit 1
+	remove_owned_tree "$STATE_DIR" || exit 1
+	log "彻底卸载完成（无反代模式：已删除 AbuseGuard 全部组件与配置）。"
 elif [ "$MODE" = thorough ]; then
 	warn "代理状态不完整；按保守方式保留反向代理/配置/证书。"
 	log "已移除 AbuseGuard 核心；代理与证书保持可用。"
 else
 	if [ -z "$PROXY_MODE" ]; then
 		log "保守卸载完成：代理状态未知，已按保守方式保留反向代理、站点与证书。"
+	elif [ "$PROXY_MODE" = none ]; then
+		log "保守卸载完成：已移除 AbuseGuard 核心，保留配置与白名单。"
 	elif [ "$PROXY_MODE" = caddy ]; then
 		log "保守卸载完成：已保留 Caddy、账户、配置；Caddyfile 中的 AbuseGuard 配置已摘除。"
 	else

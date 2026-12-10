@@ -209,7 +209,8 @@ impl ShellBackend {
                 Some(format!("{}\n{}\n", p1, p2)),
             ),
             PendingAction::SyncIntel => self.run_raw(&["--tui-action", "sync-intel"], None),
-            PendingAction::ViewRuleset
+            PendingAction::InstallProxy { .. }
+            | PendingAction::ViewRuleset
             | PendingAction::WhitelistEdit
             | PendingAction::Update
             | PendingAction::Uninstall => (false, "该操作需要交互终端执行。".to_string()),
@@ -217,16 +218,20 @@ impl ShellBackend {
     }
 
     pub fn run_interactive(&self, action: &PendingAction) -> Result<bool, String> {
-        let verb = match action {
-            PendingAction::WhitelistEdit => "wl-edit",
-            PendingAction::Update => "update",
-            PendingAction::Uninstall => "uninstall",
+        let mut args: Vec<&str> = vec!["--tui-action"];
+        match action {
+            PendingAction::InstallProxy { backend } => {
+                args.push("install-proxy");
+                args.push(backend.as_str());
+            }
+            PendingAction::WhitelistEdit => args.push("wl-edit"),
+            PendingAction::Update => args.push("update"),
+            PendingAction::Uninstall => args.push("uninstall"),
             _ => return Err("不支持的交互操作".to_string()),
-        };
+        }
         let status = Command::new("bash")
             .arg(&self.panel_script)
-            .arg("--tui-action")
-            .arg(verb)
+            .args(&args)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit())

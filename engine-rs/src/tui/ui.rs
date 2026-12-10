@@ -115,7 +115,9 @@ fn render_home(frame: &mut Frame, x: u16, y: u16, w: usize, h: u16, app: &App) {
         ("on", "off") => ("仅密码", RowTone::Warn),
         _ => ("未确认", RowTone::Muted),
     };
-    let site_cert = if app.panel.cf_token_set == Some(true) {
+    let site_cert = if app.is_no_proxy() {
+        "未装反代"
+    } else if app.panel.cf_token_set == Some(true) {
         "CF DNS-01"
     } else if app.is_nginx() {
         "未配 Token"
@@ -157,10 +159,14 @@ fn render_home(frame: &mut Frame, x: u16, y: u16, w: usize, h: u16, app: &App) {
     } else {
         app.host.kernel.as_str()
     };
-    let (proxy_val, proxy_tone) = match app.snapshot.services.proxy {
-        Some("active") => (format!("{} 运行中", app.backend_label()), RowTone::Ok),
-        Some(_) => (format!("{} 未运行", app.backend_label()), RowTone::Err),
-        None => (format!("{} 未知", app.backend_label()), RowTone::Warn),
+    let (proxy_val, proxy_tone) = if app.is_no_proxy() {
+        ("未装反代".to_string(), RowTone::Muted)
+    } else {
+        match app.snapshot.services.proxy {
+            Some("active") => (format!("{} 运行中", app.backend_label()), RowTone::Ok),
+            Some(_) => (format!("{} 未运行", app.backend_label()), RowTone::Err),
+            None => (format!("{} 未知", app.backend_label()), RowTone::Warn),
+        }
     };
     let (rs_val, rs_tone) = match app.snapshot.services.sentinel {
         Some("active") => ("运行中", RowTone::Ok),
@@ -223,14 +229,23 @@ fn render_home(frame: &mut Frame, x: u16, y: u16, w: usize, h: u16, app: &App) {
         ssh_auth_lbl,
         app.panel.ssh.keys.len()
     );
-    let ban_full = format!(
-        "{} (sshd {} · web {} · manual {})",
-        banned_total,
-        j("sshd"),
-        j("web"),
-        j("manual"),
-    );
-    let ban_compact = format!("{} (sshd {} · web {})", banned_total, j("sshd"), j("web"));
+    let (ban_full, ban_compact) = if app.is_no_proxy() {
+        (
+            format!("{} (sshd {} · manual {})", banned_total, j("sshd"), j("manual")),
+            format!("{} (sshd {})", banned_total, j("sshd")),
+        )
+    } else {
+        (
+            format!(
+                "{} (sshd {} · web {} · manual {})",
+                banned_total,
+                j("sshd"),
+                j("web"),
+                j("manual"),
+            ),
+            format!("{} (sshd {} · web {})", banned_total, j("sshd"), j("web")),
+        )
+    };
     let ban_val = if ban_full.width() <= w.saturating_sub(11) {
         ban_full.as_str()
     } else {
@@ -262,7 +277,11 @@ fn render_home(frame: &mut Frame, x: u16, y: u16, w: usize, h: u16, app: &App) {
             0,
             "1.",
             "站点与证书管理",
-            format!("{} 个站点 · {}", app.panel.sites.len(), site_cert),
+            if app.is_no_proxy() {
+                "未装反代 · 可补装".to_string()
+            } else {
+                format!("{} 个站点 · {}", app.panel.sites.len(), site_cert)
+            },
             OK,
         ),
         (
@@ -472,11 +491,15 @@ fn render_home_live_overview(w: usize, max_rows: usize, app: &App) -> Vec<Line<'
 
     let mut out: Vec<Line> = Vec::new();
     out.push(Line::from(Span::styled(
-        format!(
-            "  开放端口 ({})  ·  受保护站点 ({})",
-            app.panel.firewall.ports.len(),
-            app.panel.sites.len()
-        ),
+        if app.is_no_proxy() {
+            format!("  开放端口 ({})", app.panel.firewall.ports.len())
+        } else {
+            format!(
+                "  开放端口 ({})  ·  受保护站点 ({})",
+                app.panel.firewall.ports.len(),
+                app.panel.sites.len()
+            )
+        },
         Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
     )));
     for (txt, tag, tone) in port_lines.iter().take(max_rows) {
@@ -1493,6 +1516,36 @@ mod tests {
             assert!(narrow_fw.contains("IPv4") && narrow_fw.contains("IPv6"));
             assert!(narrow_fw.contains("↓ 下方还有内容"));
         }
+
+        let mut none_app = sample_app(false);
+        none_app.snapshot.backend = Some("none");
+        none_app.snapshot.services.proxy = None;
+        none_app.snapshot.jails.insert("web", None);
+        none_app.panel.backend = "none".to_string();
+        none_app.panel.sites.clear();
+        assert!(none_app.health_issues().is_empty());
+        assert_eq!(
+            crate::tui::model::LogFilter::All.next(none_app.effective_backend()),
+            crate::tui::model::LogFilter::Sentinel
+        );
+        for (w, h) in [(60, 34), (80, 24), (110, 30)] {
+            none_app.tab = Tab::Overview;
+            let home = render_to_string(&mut none_app, w, h);
+            assert!(home.contains("防护正常") && home.contains("无反代"));
+            assert!(!home.contains("web "));
+            assert!(!home.contains('…'), "unexpected truncation in none mode at {}x{}:\n{}", w, h, home);
+        }
+        none_app.tab = Tab::Sites;
+        none_app.settings_idx = 0;
+        let sites = render_to_string(&mut none_app, 100, 30);
+        assert!(sites.contains("安装 Caddy") && sites.contains("安装 Nginx"));
+        assert!(!sites.contains("添加新站点"));
+        none_app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            none_app.modal,
+            Some(Modal::Confirm(ref c))
+                if matches!(c.action, PendingAction::InstallProxy { ref backend } if backend == "caddy")
+        ));
     }
 
     #[test]

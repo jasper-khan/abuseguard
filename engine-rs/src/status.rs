@@ -116,6 +116,7 @@ fn collect<'a>(
         .and_then(|b| match std::str::from_utf8(&b).ok()?.trim() {
             "caddy" => Some("caddy"),
             "nginx" => Some("nginx"),
+            "none" => Some("none"),
             _ => None,
         });
     let config = read_json(config_path, CONFIG_LIMIT);
@@ -500,6 +501,40 @@ mod tests {
             value["intel"],
             json!({"local_entries":2,"synced_age_hours":3,"applied_entries":1,"applied_age_hours":1})
         );
+    }
+
+    #[test]
+    fn collects_status_without_proxy_backend() {
+        let dir = TempDir::new("status-none");
+        let root = dir.path();
+        let config = root.join("config.json");
+        std::fs::write(
+            &config,
+            serde_json::to_vec(&json!({ "paths": {"state_dir": root} })).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.join("web-server"), "none\n").unwrap();
+        let now = OffsetDateTime::parse("2026-01-12T03:00:00Z", &Rfc3339).unwrap();
+        let query = |program: &str, args: &[&str]| match (program, args) {
+            ("systemctl", [.., "rustsentinel.service"]) => {
+                Some(b"LoadState=loaded\nActiveState=active\n".to_vec())
+            }
+            ("systemctl", [.., "caddy.service" | "nginx.service" | "certbot.timer"]) => {
+                panic!("proxy unit should not be queried in none mode: {:?}", args)
+            }
+            ("rustsentinel", ["status", "--json"]) => Some(
+                br#"{"schema_version":1,"state":"ok","active_bans":3,"jails":{"sshd":3,"manual":0}}"#.to_vec(),
+            ),
+            _ => None,
+        };
+        let snapshot = collect(&config, "2.1.0", now, &query);
+        let value = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(value["backend"], "none");
+        assert!(value["services"]["proxy"].is_null());
+        assert_eq!(value["services"]["sentinel"], "active");
+        assert_eq!(value["jails"]["sshd"], 3);
+        assert!(value["jails"]["web"].is_null());
+        assert_eq!(value["banned_total"], 3);
     }
 
     #[cfg(target_os = "linux")]

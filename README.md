@@ -42,9 +42,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/jasper-khan/abuseguard/main/
 ```bash
 git clone https://github.com/jasper-khan/abuseguard
 cd abuseguard
-sudo ./install.sh                 # 从最新 release 下载预编译引擎
+sudo ./install.sh                 # 从最新 release 下载预编译引擎（默认 Caddy）
 sudo ./install.sh --from-source   # 或在本地用 Rust 编译引擎（需要 cargo）
 sudo ./install.sh --proxy=nginx   # 首次安装选择 Nginx（可与 --from-source 任意顺序组合）
+sudo ./install.sh --proxy=none    # 不安装反代（仅 SSH、防火墙、威胁情报与 ag 面板，日后可补装）
 ```
 
 默认安装和面板更新会先确定 GitHub 最新已发布 release，再使用该版本的源码、配置和引擎；从克隆目录运行默认安装也遵循此规则。引擎在临时文件中通过校验和、启动及目标版本检查后才替换旧文件。`--from-source` 和 `ABUSEGUARD_ENGINE_BIN` 仍使用本地源码及配置。
@@ -63,15 +64,16 @@ ag
 >
 > 设置 `ABUSEGUARD_REPO=you/abuseguard` 可从你自己的 fork 安装。
 
-### 反向代理后端：Caddy 或 Nginx
+### 反向代理后端：Caddy、Nginx 或不安装（`none`）
 
-首次安装必须选定一个反向代理后端；选择会写入 root 所有的 `/etc/caddy-abuseguard/web-server`（内容严格为 `caddy` 或 `nginx`，只读取、不 source），并在该安装的整个生命周期内固定：
+首次安装可选择反向代理后端（Caddy / Nginx），也可以选择不安装反代（`none`）。选择会写入 root 所有的 `/etc/caddy-abuseguard/web-server`（严格为 `caddy`、`nginx` 或 `none`，只读取、不 source）：
 
-- 交互安装会询问使用 Caddy（默认，直接回车）还是 Nginx。非交互安装默认 Caddy；要装 Nginx 请显式传 `--proxy=nginx`。
-- `--proxy=caddy|nginx` 可与 `--from-source` 以任意顺序组合；未知参数或非法值直接报错退出。
-- 更新不需要、也不读取该参数，始终沿用已记录的后端；若显式传入的 `--proxy` 与已记录值不同，安装会在安装软件包或改动主机之前报错。检测到既有安装缺少后端记录（0.6 之前的安装或状态异常）时，安装会中止并提示先升级到 0.6.2，不会静默安装另一个后端。
-- 不提供在 Caddy 与 Nginx 之间切换或迁移的功能。要更换后端只能卸载后重装。
-- 安装拒绝与另一种反向代理共存：目标机器上只要检测到另一后端的二进制/软件包/服务（即使未运行），安装会在改动主机前中止；请先手动移除该后端。
+- 交互安装会询问使用 Caddy（默认，直接回车）、Nginx，还是不安装反代（`[3]`，仅启用 SSH、防火墙、威胁情报与 `ag` 面板）。非交互安装默认 Caddy；要装 Nginx 或不装反代请显式传 `--proxy=nginx` / `--proxy=none`。
+- `--proxy=caddy|nginx|none` 可与 `--from-source` 以任意顺序组合；未知参数或非法值直接报错退出。
+- `none` 模式下不安装 Caddy/Nginx/Certbot，不启用 `[jail.web]` 与 Web 行为分析器，但保留防火墙（仍默认开放 SSH 与 443）、威胁情报内核拦截、RustSentinel SSH/手动封禁、白名单与 `ag` 面板。
+- 日后需要反向代理时，支持**单向补装**（`none -> caddy` 或 `none -> nginx`）：在 `ag` 面板「站点与证书」中选择安装 Caddy 或 Nginx，或直接运行 `sudo ./install.sh --proxy=caddy|nginx`。补装前会检查另一反代及 TCP `443` 占用（被其他程序占用则中止，不改动系统）；补装后自动启用 `[jail.web]` 与现有配置无缝衔接。
+- 更新不需要、也不读取 `--proxy` 参数，始终沿用已记录的后端（`none` 机器更新后仍保持 `none`）。一旦选定 `caddy` 或 `nginx`，不支持互切或退回 `none`；若显式传入冲突的 `--proxy`，安装会在改动主机前报错。检测到既有安装缺少后端记录（0.6 之前的安装或状态异常）时，安装会中止并提示先升级到 0.6.2，不会静默安装另一个后端。
+- 安装 Caddy 或 Nginx 时拒绝与另一种反向代理共存：目标机器上只要检测到另一后端的二进制/软件包/服务（即使未运行），安装会在改动主机前中止；请先手动移除该后端。
 
 两种后端共用同一 Rust 引擎、RustSentinel 防护配置、nftables 白名单与情报集合和 `ag` 面板；区别只在反向代理、TLS 签发与访问日志来源。
 
