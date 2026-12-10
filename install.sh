@@ -747,7 +747,7 @@ verify_rustsentinel_ready() {
 	systemctl restart rustsentinel.service \
 		|| die "rustsentinel.service 启动失败（查看：journalctl -u rustsentinel）。"
 	local jq_check='.daemon == "running" and .state == "ok" and (.jails | has("sshd") and has("web"))'
-	if [ "$PROXY_MODE" = none ]; then
+	if [ "${PROXY_MODE:-}" = none ]; then
 		jq_check='.daemon == "running" and .state == "ok" and (.jails | has("sshd"))'
 	fi
 	for attempt in {1..25}; do

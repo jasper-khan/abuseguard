@@ -73,4 +73,11 @@ fi
 WARMUP_FAILS=3 STATUS_JSON='{"daemon":"running","state":"ok","jails":{"sshd":{},"web":{}}}' verify_rustsentinel_ready
 [ "$(cat "$CALLS_FILE")" -eq 4 ] || die "expected 4 status polls, got $(cat "$CALLS_FILE")"
 
+# 5. In none mode, sshd-only readiness is accepted while missing sshd still fails.
+: > "$CALLS_FILE"
+PROXY_MODE=none STATUS_JSON='{"daemon":"running","state":"ok","jails":{"sshd":{}}}' verify_rustsentinel_ready
+if (trap - EXIT; PROXY_MODE=none STATUS_JSON='{"daemon":"running","state":"ok","jails":{}}' verify_rustsentinel_ready) 2> "$TMP/error"; then
+	die 'missing sshd jail in none mode was accepted'
+fi
+
 echo 'rustsentinel readiness tests: pass'
