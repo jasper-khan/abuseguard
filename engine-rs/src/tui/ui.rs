@@ -173,11 +173,11 @@ fn render_home(frame: &mut Frame, x: u16, y: u16, w: usize, h: u16, app: &App) {
         Some(_) => ("未运行", RowTone::Err),
         None => ("未知", RowTone::Warn),
     };
-    let (fw_val, fw_tone) = if !app.panel.firewall.nft_available {
+    let (fw_val, fw_tone) = if app.snapshot.firewall_table_present.is_none() {
         ("nftables 不可用".to_string(), RowTone::Err)
     } else if !app.panel.firewall.conflicts.is_empty() {
         (format!("存在规则冲突 · {}", in_lbl), RowTone::Warn)
-    } else if app.panel.firewall.running {
+    } else if app.snapshot.firewall_table_present == Some(true) {
         if !app.panel.firewall.boot_enabled {
             (format!("nft(开机未开) · {}", in_lbl), RowTone::Warn)
         } else if !app.panel.firewall.ipv4_in && !app.panel.firewall.ipv6_in {
@@ -297,7 +297,7 @@ fn render_home(frame: &mut Frame, x: u16, y: u16, w: usize, h: u16, app: &App) {
             "封禁 IP 与白名单",
             format!(
                 "{} 封禁 · {} 白名单",
-                app.panel.banned.len(),
+                banned_total,
                 app.panel.whitelist.len()
             ),
             OK,
@@ -1263,11 +1263,11 @@ fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::status::{Intel, Services, Snapshot, Timers, Unit};
+    use crate::status::{BannedItem, Intel, Services, Snapshot, Timers, Unit};
     use crate::tui::backend::parse_os_label;
     use crate::tui::model::{
-        BannedItem, CertItem, CommandEffect, FirewallData, HostInfo, LogsData, Modal, PanelData,
-        PendingAction, PortRule, SiteItem, SshData, SshKeyItem, Tab,
+        CertItem, CommandEffect, FirewallData, HostInfo, LogsData, Modal, PanelData, PendingAction,
+        PortRule, SiteItem, SshData, SshKeyItem, Tab,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::backend::TestBackend;
@@ -1310,6 +1310,16 @@ mod tests {
             firewall_table_present: Some(true),
             intel_table_present: Some(true),
             jails,
+            banned: vec![
+                BannedItem {
+                    jail: "sshd".to_string(),
+                    ip: "198.51.100.10".to_string(),
+                },
+                BannedItem {
+                    jail: "web".to_string(),
+                    ip: "198.51.100.25".to_string(),
+                },
+            ],
             banned_total: Some(1407),
             intel: Intel {
                 local_entries: Some(134320),
@@ -1349,13 +1359,9 @@ mod tests {
                 vec![]
             },
             firewall: FirewallData {
-                nft_available: true,
-                running: true,
                 boot_enabled: true,
                 ipv4_in: true,
                 ipv6_in: false,
-                intel_running: true,
-                intel_entries: "134320".to_string(),
                 ports: vec![
                     PortRule {
                         proto: "tcp".to_string(),
@@ -1378,16 +1384,6 @@ mod tests {
                 ],
                 conflicts: vec![],
             },
-            banned: vec![
-                BannedItem {
-                    jail: "sshd".to_string(),
-                    ip: "198.51.100.10".to_string(),
-                },
-                BannedItem {
-                    jail: "web".to_string(),
-                    ip: "198.51.100.25".to_string(),
-                },
-            ],
             whitelist: vec!["203.0.113.5".to_string(), "2001:db8::/32".to_string()],
             ssh: SshData {
                 ports: vec!["22".to_string()],

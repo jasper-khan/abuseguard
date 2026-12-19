@@ -1,4 +1,4 @@
-// Rendering only: this module never loads nftables or writes a policy file.
+// Parsing and rendering only: this module never loads nftables or writes a policy file.
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write as _};
 use std::net::IpAddr;
@@ -45,6 +45,57 @@ fn source_family(source: &str) -> Option<&'static str> {
     Some(family)
 }
 
+fn valid_port(proto: &str, port: &str) -> bool {
+    matches!(proto, "tcp" | "udp")
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && matches!(port.parse::<u16>(), Ok(1..=65535))
+}
+
+// Read only the managed port rules, including the original IPv4-only format.
+// An unrecognised port rule must stop a rewrite before it loses a restriction.
+pub fn firewall_ports(input: impl BufRead) -> Result<Vec<[String; 3]>, String> {
+    let mut ports = Vec::new();
+    for (index, line) in input.lines().enumerate() {
+        let line = line.map_err(|e| e.to_string())?;
+        let fields: Vec<_> = line
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split_ascii_whitespace()
+            .collect();
+        let invalid = || format!("invalid managed firewall rule at line {}", index + 1);
+        let (proto, port, source) = match fields.as_slice() {
+            [proto, "dport", port, "accept"]
+            | ["meta", "nfproto", "ipv4", proto, "dport", port, "accept"] => (*proto, *port, "any"),
+            [family, "saddr", source, proto, "dport", port, "accept"]
+                if source_family(source) == Some(*family) =>
+            {
+                (*proto, *port, *source)
+            }
+            ["udp", "sport", "67", "udp", "dport", "68", "accept"]
+            | ["udp", "sport", "547", "udp", "dport", "546", "accept"] => continue,
+            _ if fields.contains(&"dport") => return Err(invalid()),
+            _ => continue,
+        };
+        if !valid_port(proto, port) {
+            return Err(invalid());
+        }
+        ports.push([proto.into(), port.into(), source.into()]);
+    }
+    Ok(ports)
+}
+
+pub fn run_firewall_ports() {
+    let rows = firewall_ports(io::stdin().lock()).unwrap_or_else(|e| crate::util::fatalf(&e));
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    for [proto, port, source] in rows {
+        writeln!(out, "{proto} {port} {source}")
+            .unwrap_or_else(|e| crate::util::fatalf(&e.to_string()));
+    }
+    out.flush()
+        .unwrap_or_else(|e| crate::util::fatalf(&e.to_string()));
+}
+
 fn render_firewall(ports: impl BufRead, ipv4_in: bool, ipv6_in: bool) -> Result<String, String> {
     let mut out = format!("# policy ipv4-in={} ipv6-in={}\n", u8::from(ipv4_in), u8::from(ipv6_in));
     out.push_str(FIREWALL_HEAD);
@@ -59,11 +110,8 @@ fn render_firewall(ports: impl BufRead, ipv4_in: bool, ipv6_in: bool) -> Result<
         let mut fields = line.split_ascii_whitespace();
         let Some(proto) = fields.next() else { continue };
         let invalid = || format!("invalid firewall port row {}", index + 1);
-        if !matches!(proto, "tcp" | "udp") {
-            return Err(invalid());
-        }
         let port = fields.next().ok_or_else(invalid)?;
-        if !port.bytes().all(|b| b.is_ascii_digit()) || !matches!(port.parse::<u16>(), Ok(1..=65535)) {
+        if !valid_port(proto, port) {
             return Err(invalid());
         }
         let source = fields.next().unwrap_or("any");
@@ -129,6 +177,26 @@ mod tests {
             "\t}\n}\n",
         );
         assert_eq!(rules, expected);
+        assert_eq!(
+            firewall_ports(rules.as_bytes()).unwrap(),
+            [
+                ["tcp", "22", "any"],
+                ["udp", "443", "any"],
+                ["tcp", "8443", "203.0.113.5/32"],
+                ["tcp", "8443", "2001:0DB8:0::5"],
+            ]
+        );
+    }
+
+    #[test]
+    fn accepts_legacy_ports_but_never_silently_drops_a_bad_source_rule() {
+        let old = "meta nfproto ipv4 tcp dport 22 accept\n";
+        assert_eq!(
+            firewall_ports(old.as_bytes()).unwrap(),
+            [["tcp", "22", "any"]]
+        );
+        let broken = format!("{old}ip saddr ::1 tcp dport 443 accept\n");
+        assert!(firewall_ports(broken.as_bytes()).is_err());
     }
 
     #[test]

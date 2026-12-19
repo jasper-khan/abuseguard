@@ -431,47 +431,18 @@ act_banned() {
 }
 
 act_unban() {
-	local ip rc
+	local ip
 	read -r -p "输入要解封的 IP（留空取消）: " ip
-	ip="$(printf '%s' "$ip" | tr -d '[:space:]')"
-	[ -z "$ip" ] && return
-	wl_valid "$ip" || { echo "  IP 格式无效。"; pause; return; }
-	if rustsentinel unban "$ip" >/dev/null 2>&1; then
-		echo "  已清除 $ip 的行为封禁（所有 jail）。"
-	else
-		echo "  解封失败，或该 IP 当前未被封禁。"
-	fi
-	# A cleared behaviour ban does not override the feed: say so instead of
-	# implying the source is now reachable.
-	rc=0
-	"$ENGINE" allowlist-check --ip "${ip%%/*}" >/dev/null 2>&1 || rc=$?
-	if [ "$rc" = 0 ]; then
-		echo "  该 IP 在白名单中；内核情报例外已放行，仍受端口规则限制。"
-	elif [[ "$ip" != *:* && "$ip" != */* ]] && nft get element inet "$INTEL_TABLE" block4 '{' "$ip" '}' >/dev/null 2>&1; then
-		echo "  ${C_Y}注意：$ip 仍在威胁情报名单上，内核仍会拦截。要放行请加入白名单。${C_0}"
-	fi
+	[ -n "$ip" ] || return 0
+	tui_action unban-ip "$ip" || true
 	pause
 }
 
 act_ban() {
-	local ip allow_status
+	local ip
 	read -r -p "输入要立即封禁的 IP（留空取消）: " ip
-	ip="$(printf '%s' "$ip" | tr -d '[:space:]')"
-	[ -z "$ip" ] && return
-	case "$ip" in */*) echo "  手动封禁仅支持单个 IPv4/IPv6 地址，不支持网段。"; pause; return ;; esac
-	wl_valid "$ip" || { echo "  IP 格式无效。"; pause; return; }
-	allow_status=0
-	"$ENGINE" allowlist-check --ip "$ip" >/dev/null 2>&1 || allow_status=$?
-	case "$allow_status" in
-		0) echo "  该 IP 已在白名单中，不能封禁。"; pause; return ;;
-		1) ;;
-		*) echo "  无法可靠检查白名单，已取消封禁。"; pause; return ;;
-	esac
-	if rustsentinel ban "$ip" 90d >/dev/null 2>&1; then
-		echo "  已封禁 $ip（manual，90 天）。"
-	else
-		echo "  封禁失败（检查 rustsentinel 是否运行）。"
-	fi
+	[ -n "$ip" ] || return 0
+	tui_action ban-ip "$ip" || true
 	pause
 }
 
@@ -513,15 +484,13 @@ wl_apply() {
 
 act_whitelist() {
 	local -a items
-	local line ip num target tmp c i
+	local line ip num c i entries
 	while true; do
 		panel_start "防火墙 / IP 白名单"
 		panel_row " 白名单 IP 不会被封禁，仍受端口规则限制。"
+		entries="$("$ENGINE" allowlist-edit "$WHITELIST" list)" || { pause; return 1; }
 		items=()
-		while IFS= read -r line; do
-			line="${line%%#*}"; line="$(printf '%s' "$line" | tr -d '[:space:]')"
-			[ -n "$line" ] && items+=("$line")
-		done < "$WHITELIST"
+		if [ -n "$entries" ]; then mapfile -t items <<< "$entries"; fi
 		if [ "${#items[@]}" -eq 0 ]; then
 			panel_row " （空）"
 		else
@@ -536,26 +505,9 @@ act_whitelist() {
 		case "$c" in
 			1)
 				echo "  批量添加：每行一个，或用空格/逗号分隔多个；输入空行结束。"
-				local added=0 skipped=0 tok
-				tmp="$(wl_candidate)" || { echo "  无法创建白名单候选文件。"; sleep 1; continue; }
-				while IFS= read -r ip; do
-					[ -z "$ip" ] && break
-					ip="${ip//,/ }"
-					for tok in $ip; do
-						if ! wl_valid "$tok"; then echo "    跳过(格式无效)：$tok"; skipped=$((skipped+1)); continue; fi
-						if grep -qxF "$tok" "$tmp" 2>/dev/null; then echo "    跳过(已存在)：$tok"; skipped=$((skipped+1)); continue; fi
-						printf '%s\n' "$tok" >> "$tmp"; added=$((added+1)); echo "    待添加：$tok"
-					done
-				done
-				if [ "$added" -gt 0 ] && wl_commit "$tmp"; then
-					tmp=""
-					echo "  新增 $added，跳过 $skipped。"
-					wl_apply
-				else
-					rm -f -- "$tmp"
-					[ "$added" -eq 0 ] && echo "  完成：新增 0，跳过 $skipped" \
-						|| echo "  候选白名单未通过完整校验，原文件保持不变。"
-				fi
+				while IFS= read -r ip && [ -n "$ip" ]; do
+					printf '%s\n' "$ip"
+				done | tui_action wl-add || true
 				sleep 1 ;;
 			2)
 				[ "${#items[@]}" -eq 0 ] && { echo "  没有可删除的条目"; sleep 1; continue; }
@@ -563,23 +515,10 @@ act_whitelist() {
 				read -r -p "  输入要删除的编号: " num
 				case "$num" in ''|*[!0-9]*) continue ;; esac
 				if [ "$num" -lt 1 ] || [ "$num" -gt "${#items[@]}" ]; then echo "  编号超出范围"; sleep 1; continue; fi
-				target="${items[$((num-1))]}"
-				tmp="$(wl_candidate)" || { echo "  无法创建白名单候选文件。"; sleep 1; continue; }
-				# 删掉“去注释去空格后 == target”的行，保留注释/空行/其它条目
-				if awk -v t="$target" '{l=$0; sub(/#.*/,"",l); gsub(/[ \t]/,"",l); if (l!=t) print}' "$WHITELIST" > "$tmp" \
-					&& wl_commit "$tmp"; then
-					tmp=""; echo "  已删除：$target"; wl_apply
-				else
-					rm -f -- "$tmp"; echo "  候选白名单无效，原文件保持不变。"
-				fi
+				tui_action wl-del "${items[$((num-1))]}" || true
 				sleep 1 ;;
 			3)
-				tmp="$(wl_candidate)" || { echo "  无法创建白名单候选文件。"; sleep 1; continue; }
-				if "${EDITOR:-nano}" "$tmp" && wl_commit "$tmp"; then
-					tmp=""; echo "  白名单已保存。"; wl_apply
-				else
-					rm -f -- "$tmp"; echo "  白名单格式无效或编辑失败，原文件保持不变。"
-				fi
+				tui_action wl-edit || true
 				sleep 1 ;;
 			'') return ;;
 			0) return ;;
@@ -616,11 +555,7 @@ firewall_check_conflicts() {
 
 firewall_ports() {
 	[ -f "$FIREWALL_FILE" ] || return 0
-	awk '
-		$1 == "meta" && $2 == "nfproto" && $3 == "ipv4" && ($4 == "tcp" || $4 == "udp") && $5 == "dport" && $7 == "accept" { print $4, $6, "any"; next }
-		($1 == "ip" || $1 == "ip6") && $2 == "saddr" && ($4 == "tcp" || $4 == "udp") && $5 == "dport" && $7 == "accept" { print $4, $6, $3; next }
-		NF == 4 && ($1 == "tcp" || $1 == "udp") && $2 == "dport" && $4 == "accept" { print $1, $3, "any" }
-	' "$FIREWALL_FILE"
+	"$ENGINE" firewall-ports < "$FIREWALL_FILE"
 }
 
 firewall_note_clean() {
@@ -1070,10 +1005,12 @@ act_ssh_port() {
 		echo "端口 $new 已被其他服务监听，已取消。"
 		return 1
 	fi
-	old_sources="$(firewall_ports | awk -v p="$cur" '$1 == "tcp" && $2 == p { print $3 }' | sort -u)"
+	local rules
+	rules="$(firewall_ports)" || return 1
+	old_sources="$(awk -v p="$cur" '$1 == "tcp" && $2 == p { print $3 }' <<< "$rules" | sort -u)"
 	if printf '%s\n' "$old_sources" | grep -qxF any; then old_sources=any; fi
 	[ -n "$old_sources" ] || old_sources=any
-	target_sources="$(firewall_ports | awk -v p="$new" '$1 == "tcp" && $2 == p { print $3 }' | sort -u)"
+	target_sources="$(awk -v p="$new" '$1 == "tcp" && $2 == p { print $3 }' <<< "$rules" | sort -u)"
 	if [ "$old_sources" != any ]; then
 		for src in $target_sources; do
 			if ! printf '%s\n' "$old_sources" | grep -qxF "$src"; then
@@ -1590,7 +1527,7 @@ act_install_proxy() {
 }
 
 act_sites() {
-	local choice dom t hp up tls num target out d u mode
+	local choice dom t hp num d u mode i
 	local -a doms
 	while true; do
 		panel_start "站点与证书"
@@ -1654,106 +1591,25 @@ act_sites() {
 				read -r -p "  域名（如 example.com）: " dom
 				dom="$(printf '%s' "$dom" | tr -d '[:space:]')"
 				domain_valid "$dom" || { echo "  域名格式无效"; sleep 1; continue; }
-				if [ "$mode" = nginx ]; then
-					for d in "${doms[@]}"; do
-						[ "$d" = "$dom" ] && { echo "  该域名已存在"; sleep 1; continue 2; }
-					done
-				else
-					[ -e "$SITES_DIR/$dom.caddy" ] && { echo "  该域名已存在"; sleep 1; continue; }
-				fi
 				echo "  上游类型："
 				echo "  [1] 本地 IP:端口（如 127.0.0.1:3000）"
 				echo "  [2] 公网 IP:端口（如 203.0.113.10:8080）"
 				read -r -p "  请选择: " t
 				case "$t" in
-					1) read -r -p "  本地 IP:端口: " hp; hp="$(printf '%s' "$hp" | tr -d '[:space:]')"
-					   hostport_valid "$hp" || { echo "  IP:端口 格式无效"; sleep 1; continue; }
-					   up="$hp" ;;
-					2) read -r -p "  公网 IP:端口: " hp; hp="$(printf '%s' "$hp" | tr -d '[:space:]')"
-					   hostport_valid "$hp" || { echo "  IP:端口 格式无效"; sleep 1; continue; }
-					   up="$hp" ;;
+					1) read -r -p "  本地 IP:端口: " hp ;;
+					2) read -r -p "  公网 IP:端口: " hp ;;
 					*) continue ;;
 				esac
-				if [ "$mode" = nginx ]; then
-					# 站点文件、整份配置校验、reload 与回滚都由运行时脚本负责。
-					if out="$(nginx_add_site "$dom" "$up" 2>&1)"; then
-						[ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/    /'
-						echo "  已添加 $dom → $up（nginx 已应用配置）"
-					else
-						echo "  ${C_Y}添加失败，未启用该站点。诊断：${C_0}"
-						printf '%s\n' "$out" | sed 's/^/    /'
-					fi
-					sleep 2; continue
-				fi
-				tls=auto
-				if cf_is_set; then tls=cloudflare; fi
-				if ! out="$("$ENGINE" caddy-render "$dom" "$up" "$tls")"; then
-					echo "  无法生成 Caddy 配置；未修改配置。"
-					sleep 2; continue
-				fi
-				if ! "$ENGINE" config-transaction add "$SITES_DIR" "$dom" <<< "$out"; then
-					echo "  无法写入站点配置，或该域名已存在。"
-					sleep 2; continue
-				fi
-				if ! out="$(validate_caddyfile "$CADDYFILE" 2>&1)"; then
-					if "$ENGINE" config-transaction rollback "$SITES_DIR" "$dom"; then
-						echo "  配置校验失败，已回滚。错误："
-					else
-						echo "  配置校验失败，且回滚未完成；请检查 $SITES_DIR/.site-transaction。错误：" >&2
-					fi
-					printf '%s\n' "$out" | grep -iE 'error|invalid' | head -3 | sed 's/^/    /'
-					sleep 2; continue
-				fi
-				if ! caddy_reload_or_restart; then
-					if "$ENGINE" config-transaction rollback "$SITES_DIR" "$dom"; then
-						echo "  Caddy 应用失败，新站点配置已移除。"
-						caddy_restart_active && echo "  Caddy 已恢复运行。" || echo "  Caddy 服务未恢复，请检查服务日志。" >&2
-					else
-						echo "  Caddy 应用失败，新站点配置移除失败；请检查 $SITES_DIR/.site-transaction。" >&2
-					fi
-					sleep 2; continue
-				fi
-				if ! "$ENGINE" config-transaction commit "$SITES_DIR" "$dom"; then
-					echo "  Caddy 已应用配置，但站点事务未完成；请检查 $SITES_DIR/.site-transaction。" >&2
-					sleep 2; continue
-				fi
-				echo "  已添加 $dom → $up （caddy 已应用配置）"; sleep 1 ;;
+				tui_action site-add "$dom" "$hp" || true
+				sleep 2 ;;
 			2)
 				[ "${#doms[@]}" -eq 0 ] && { echo "  没有可删除的站点"; sleep 1; continue; }
 				i=1; for d in "${doms[@]}"; do printf "  [%d] %s\n" "$i" "$d"; i=$((i+1)); done
 				read -r -p "  输入要删除的编号: " num
 				case "$num" in ''|*[!0-9]*) continue ;; esac
 				if [ "$num" -lt 1 ] || [ "$num" -gt "${#doms[@]}" ]; then echo "  编号超出范围"; sleep 1; continue; fi
-				target="${doms[$((num-1))]}"
-				if [ "$mode" = nginx ]; then
-					# 运行时脚本负责整份配置校验、reload、回滚，并说明证书材料保留情况。
-					if out="$(nginx_delete_site "$target" 2>&1)"; then
-						[ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/    /'
-						echo "  已删除 $target（nginx 已应用配置）"
-					else
-						echo "  ${C_Y}删除失败，原站点配置保持不变。诊断：${C_0}"
-						printf '%s\n' "$out" | sed 's/^/    /'
-					fi
-					sleep 2; continue
-				fi
-				if ! "$ENGINE" config-transaction remove "$SITES_DIR" "$target"; then
-					echo "  无法备份站点配置，未删除。"
-					sleep 1; continue
-				fi
-				if ! caddy_reload_or_restart; then
-					if "$ENGINE" config-transaction rollback "$SITES_DIR" "$target"; then
-						echo "  Caddy 应用失败，已恢复原站点配置。"
-						caddy_restart_active && echo "  Caddy 已恢复运行。" || echo "  Caddy 服务未恢复，请检查服务日志。" >&2
-					else
-						echo "  Caddy 应用失败，原站点配置恢复失败；请检查 $SITES_DIR/.site-transaction。" >&2
-					fi
-					sleep 2; continue
-				fi
-				if ! "$ENGINE" config-transaction commit "$SITES_DIR" "$target"; then
-					echo "  Caddy 已应用配置，但站点事务未完成；请检查 $SITES_DIR/.site-transaction。" >&2
-					sleep 2; continue
-				fi
-				echo "  已删除 $target （caddy 已应用配置）"; sleep 1 ;;
+				tui_action site-del "${doms[$((num-1))]}" || true
+				sleep 2 ;;
 			3) panel_title "站点与证书 / Cloudflare API Token"; act_cftoken ;;
 			''|0) return ;;
 			*) echo "请输入 0–3 之间的菜单编号。"; pause ;;
@@ -1977,12 +1833,8 @@ tui_data() {
 	case "$scope" in
 		panel)
 			local mode="" backend_err="" cf_set=null
-			local sites_json='[]' certs_json='[]' ports_json='[]' conflicts_json='[]'
-			local banned_json='[]' wl_json='[]' ssh_ports_json='[]' ssh_keys_json='[]'
-			local nft_ok=false fw_run=false boot_ok=false ipv4_ok=false ipv6_ok=false
-			local intel_run=false intel_n=""
-			local ssh_pw=unknown ssh_pk=unknown ssh_kbd=unknown root_pw=false root_key=false conn_fam=""
-			local line d u warn
+			local sites_json='[]' certs_json='[]' conflicts_json='[]' ssh_keys_json='[]'
+			local boot_ok=false ipv4_ok=false ipv6_ok=false root_pw=false conn_fam="" warn
 
 			if ! mode="$(proxy_mode)"; then
 				mode=""
@@ -2005,58 +1857,16 @@ tui_data() {
 				fi
 			fi
 
-			if nft -t list ruleset >/dev/null 2>&1; then nft_ok=true; fi
-			if firewall_running; then fw_run=true; fi
 			if systemctl is-enabled --quiet "$FIREWALL_SERVICE" 2>/dev/null; then boot_ok=true; fi
 			firewall_policy_load
 			[ "$fw_ipv4_in" = 1 ] && ipv4_ok=true
 			[ "$fw_ipv6_in" = 1 ] && ipv6_ok=true
-			if intel_table_present; then
-				intel_run=true
-				intel_n="$(intel_applied_count)"
-			fi
-			local notes_arg=""
-			[ -r "$PORT_NOTES_FILE" ] && notes_arg="$PORT_NOTES_FILE"
-			ports_json="$(firewall_ports 2>/dev/null | awk -v nf="$notes_arg" '
-				BEGIN {
-					if (nf != "") {
-						while ((getline line < nf) > 0) {
-							n = split(line, a, "\t");
-							if (n >= 4) notes[a[1] " " a[2] " " a[3]] = a[4];
-						}
-						close(nf);
-					}
-				}
-				NF >= 2 {
-					src = (NF >= 3 && $3 != "") ? $3 : "any";
-					key = $1 " " $2 " " src;
-					printf "%s\t%s\t%s\t%s\n", $1, $2, src, (key in notes ? notes[key] : "");
-				}
-			' | jq -R -s '
-				split("\n") | map(select(length > 0) | split("\t") | {proto: .[0], port: .[1], source: (.[2] // "any"), note: (.[3] // "")})
-			')" || ports_json='[]'
 			warn="$(firewall_check_conflicts 2>&1)" || true
 			if [ -n "$warn" ]; then
 				conflicts_json="$(printf '%s\n' "$warn" | tui_json_lines)" || conflicts_json='[]'
 			fi
 
-			banned_json="$(
-				rustsentinel status --json 2>/dev/null \
-					| jq '[.bans[]? | {jail: .jail, ip: .ip}]' 2>/dev/null
-			)" || banned_json='[]'
-
-			if [ -r "$WHITELIST" ]; then
-				wl_json="$(
-					awk '{ sub(/#.*/, ""); gsub(/[ \t\r]+/, ""); if (length($0) > 0) print }' "$WHITELIST" | tui_json_lines
-				)" || wl_json='[]'
-			fi
-
-			ssh_ports_json="$(ssh_current_ports 2>/dev/null | sed '/^$/d' | tui_json_lines)" || ssh_ports_json='[]'
-			ssh_pw="$(ssh_auth_state passwordauthentication)"
-			ssh_pk="$(ssh_auth_state pubkeyauthentication)"
-			ssh_kbd="$(ssh_auth_state kbdinteractiveauthentication)"
 			root_password_login_ready && root_pw=true
-			root_key_login_ready && root_key=true
 			if [ -n "${SSH_CONNECTION:-}" ]; then
 				set -- $SSH_CONNECTION
 				case "${3:-}" in *:*) conn_fam=IPv6 ;; ?*) conn_fam=IPv4 ;; esac
@@ -2069,33 +1879,19 @@ tui_data() {
 
 			[ -n "$sites_json" ] || sites_json='[]'
 			[ -n "$certs_json" ] || certs_json='[]'
-			[ -n "$ports_json" ] || ports_json='[]'
 			[ -n "$conflicts_json" ] || conflicts_json='[]'
-			[ -n "$banned_json" ] || banned_json='[]'
-			[ -n "$wl_json" ] || wl_json='[]'
-			[ -n "$ssh_ports_json" ] || ssh_ports_json='[]'
 			[ -n "$ssh_keys_json" ] || ssh_keys_json='[]'
 
 			# Stream all list payloads via stdin (bash builtin printf -> jq -s) to avoid Linux MAX_ARG_STRLEN (128 KiB).
-			printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
-				"$sites_json" "$certs_json" "$ports_json" "$conflicts_json" \
-				"$banned_json" "$wl_json" "$ssh_ports_json" "$ssh_keys_json" \
+			printf '%s\n%s\n%s\n%s\n' "$sites_json" "$certs_json" "$conflicts_json" "$ssh_keys_json" \
 			| jq -s \
 				--arg backend "$mode" \
 				--arg backend_error "$backend_err" \
 				--argjson cf_token_set "$cf_set" \
-				--argjson nft_available "$nft_ok" \
-				--argjson fw_running "$fw_run" \
 				--argjson boot_enabled "$boot_ok" \
 				--argjson ipv4_in "$ipv4_ok" \
 				--argjson ipv6_in "$ipv6_ok" \
-				--argjson intel_running "$intel_run" \
-				--arg intel_entries "$intel_n" \
-				--arg ssh_pw "$ssh_pw" \
-				--arg ssh_pk "$ssh_pk" \
-				--arg ssh_kbd "$ssh_kbd" \
 				--argjson root_pw "$root_pw" \
-				--argjson root_key "$root_key" \
 				--arg ssh_conn_family "$conn_fam" \
 				--arg repo "$ABUSEGUARD_REPO" \
 				'{
@@ -2105,27 +1901,15 @@ tui_data() {
 					sites: .[0],
 					certs: .[1],
 					firewall: {
-						nft_available: $nft_available,
-						running: $fw_running,
 						boot_enabled: $boot_enabled,
 						ipv4_in: $ipv4_in,
 						ipv6_in: $ipv6_in,
-						intel_running: $intel_running,
-						intel_entries: $intel_entries,
-						ports: .[2],
-						conflicts: .[3]
+						conflicts: .[2]
 					},
-					banned: .[4],
-					whitelist: .[5],
 					ssh: {
-						ports: .[6],
-						password_auth: $ssh_pw,
-						pubkey_auth: $ssh_pk,
-						kbd_auth: $ssh_kbd,
 						root_pw_ready: $root_pw,
-						root_key_ready: $root_key,
 						ssh_conn_family: $ssh_conn_family,
-						keys: .[7]
+						keys: .[3]
 					},
 					repo: $repo
 				}'
@@ -2329,46 +2113,17 @@ tui_action() {
 				echo "注意：$ip 仍在威胁情报名单上，内核仍会拦截。要放行请加入白名单。"
 			fi
 			;;
-		wl-add)
-			local added=0 skipped=0 ip tok tmp
-			tmp="$(wl_candidate)" || { echo "无法创建白名单候选文件。"; return 1; }
-			while IFS= read -r ip || [ -n "$ip" ]; do
-				ip="${ip//,/ }"
-				for tok in $ip; do
-					[ -n "$tok" ] || continue
-					if ! wl_valid "$tok"; then echo "跳过(格式无效)：$tok"; skipped=$((skipped+1)); continue; fi
-					if grep -qxF "$tok" "$tmp" 2>/dev/null; then echo "跳过(已存在)：$tok"; skipped=$((skipped+1)); continue; fi
-					printf '%s\n' "$tok" >> "$tmp"; added=$((added+1)); echo "已添加：$tok"
-				done
-			done
-			if [ "$added" -gt 0 ] && wl_commit "$tmp"; then
-				tmp=""
-				echo "新增 $added，跳过 $skipped。"
-				wl_apply
-			else
+		wl-add|wl-del)
+			local op=add tmp
+			[ "$verb" != wl-del ] || op=remove
+			tmp="$(mktemp "$CONF_DIR/.whitelist.XXXXXX")" || { echo "无法创建白名单候选文件。"; return 1; }
+			if ! "$ENGINE" allowlist-edit "$WHITELIST" "$op" "$@" > "$tmp" || ! wl_commit "$tmp"; then
 				rm -f -- "$tmp"
-				if [ "$added" -eq 0 ]; then
-					echo "未新增有效条目（跳过 $skipped）。"
-				else
-					echo "候选白名单未通过完整校验，原文件保持不变。"
-				fi
+				echo "原白名单保持不变。"
 				return 1
 			fi
-			;;
-		wl-del)
-			local target="${1:-}" tmp
-			[ -n "$target" ] || { echo "未指定白名单条目。"; return 1; }
-			tmp="$(wl_candidate)" || { echo "无法创建白名单候选文件。"; return 1; }
-			if awk -v t="$target" '{l=$0; sub(/#.*/,"",l); gsub(/[ \t]/,"",l); if (l!=t) print}' "$WHITELIST" > "$tmp" \
-				&& wl_commit "$tmp"; then
-				tmp=""
-				echo "已删除：$target"
-				wl_apply
-			else
-				rm -f -- "$tmp"
-				echo "候选白名单无效，原文件保持不变。"
-				return 1
-			fi
+			echo "白名单已保存。"
+			wl_apply
 			;;
 		wl-edit)
 			local tmp

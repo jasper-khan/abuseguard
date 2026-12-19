@@ -319,6 +319,56 @@ fn plan_migration(input: &str, mut occupied: HashSet<String>) -> Result<Plan, St
     Ok(plan)
 }
 
+// Only direct site directives count. Comments, heredocs and nested routes
+// may contain identical text and must survive a reinstall unchanged.
+fn protect_site(input: &str, domain: &str) -> Result<String, String> {
+    use Token::Bare;
+    let mut state = LexState::default();
+    let (mut depth, mut offset) = (0, 0);
+    let (mut header, mut import, mut has_id) = (None, None, false);
+    for raw in input.split_inclusive('\n') {
+        let line = state.line(raw, offset == 0);
+        let next = depth_after(&line.tokens, depth)?;
+        if depth == 0 && next == 1 {
+            if header.replace(offset + raw.len()).is_some() {
+                return Err("multiple blocks in managed site".into());
+            }
+        } else if depth == 1 && !line.continued && !line.continues {
+            match line.tokens.as_slice() {
+                [Bare("import"), Bare("abuseguard")] => {
+                    import.get_or_insert(offset);
+                }
+                [Bare("vars"), Bare("abuseguard_site_id"), Bare(id)] => {
+                    if !id.strip_prefix("s_").is_some_and(|hex| {
+                        hex.len() == 8
+                            && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    }) {
+                        return Err("invalid abuseguard_site_id".into());
+                    }
+                    has_id = true;
+                }
+                _ => {}
+            }
+        }
+        depth = next;
+        offset += raw.len();
+    }
+    let start = header
+        .filter(|_| depth == 0)
+        .ok_or("missing or unclosed managed site block")?;
+    let mut extra = String::new();
+    if !has_id {
+        let id = crate::util::site_id_for_domain(domain);
+        extra.push_str(&format!("\tvars abuseguard_site_id {id}\n"));
+    }
+    if import.is_none() {
+        extra.push_str("\timport abuseguard\n");
+    }
+    let mut result = input.to_owned();
+    result.insert_str(import.unwrap_or(start), &extra);
+    Ok(result)
+}
+
 fn occupied_sites(dir: &Path) -> io::Result<HashSet<String>> {
     let mut names = HashSet::new();
     match fs::read_dir(dir) {
@@ -409,13 +459,30 @@ fn report_failure(message: &str, status: i32) -> ! {
 }
 
 pub fn run(args: &[String]) {
+    if let [flag, file] = args {
+        if flag == "--protect" {
+            let path = Path::new(file);
+            let domain = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_else(|| report_failure("invalid site name", 2));
+            let output = read_input(path)
+                .and_then(|input| protect_site(&input, domain))
+                .unwrap_or_else(|e| report_failure(&format!("{file}: {e}"), 3));
+            io::stdout()
+                .lock()
+                .write_all(output.as_bytes())
+                .unwrap_or_else(|e| report_failure(&e.to_string(), 2));
+            return;
+        }
+    }
     let (input, existing_sites, output_paths) = match args {
         [flag, input, existing_sites] if flag == "--plan" => (input, existing_sites, None),
         [input, output_main, output_sites, existing_sites] if input != "--plan" => {
             (input, existing_sites, Some((output_main, output_sites)))
         }
         _ => report_failure(
-            "usage: migrate-caddy-sites INPUT OUTPUT_MAIN OUTPUT_SITES EXISTING_SITES | migrate-caddy-sites --plan INPUT EXISTING_SITES",
+            "usage: migrate-caddy-sites INPUT OUTPUT_MAIN OUTPUT_SITES EXISTING_SITES | migrate-caddy-sites --plan INPUT EXISTING_SITES | migrate-caddy-sites --protect FILE",
             2,
         ),
     };
@@ -442,6 +509,18 @@ pub fn run(args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protects_existing_site_once_and_ignores_literal_directives() {
+        let input = "Example.test {\n\trespond <<BODY\nimport abuseguard\nvars abuseguard_site_id s_00000000\nBODY\n}\n";
+        let output = protect_site(input, "Example.test").unwrap();
+        let id = crate::util::site_id_for_domain("example.test");
+        assert!(output.starts_with(&format!(
+            "Example.test {{\n\tvars abuseguard_site_id {id}\n\timport abuseguard\n"
+        )));
+        assert_eq!(protect_site(&output, "example.test").unwrap(), output);
+        assert!(protect_site("example.test {\n", "example.test").is_err());
+    }
 
     #[test]
     fn migrates_legacy_log_once_and_keeps_nested_routes() {

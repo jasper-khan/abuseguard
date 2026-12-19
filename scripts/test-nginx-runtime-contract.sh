@@ -7,8 +7,7 @@
 # reload rollback, reuse of an existing lineage, and unrelated-site preservation.
 #
 # Usage: scripts/test-nginx-runtime-contract.sh
-# Set ABUSEGUARD_TEST_NGINX_RENDER_BIN to exercise real Rust rendering; without
-# it this fixture deliberately has no installed engine and tests bootstrap.
+# Uses ABUSEGUARD_ENGINE_BIN or the local release build.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -159,26 +158,8 @@ export FAKE_CERTBOT_LOG FAKE_NGINX_CONFIG_OK FAKE_RELOAD_FAIL FAKE_RELOAD_NOOP \
 	FAKE_RELOAD_NOOP_NAME FAKE_RELOAD_DRAIN_FILE FAKE_NGINX_SKIP_NAME \
 	FAKE_MASTER_PID_FILE NGINX_SITES_ENABLED NGINX_LETSENCRYPT_DIR
 
-if [ -n "${ABUSEGUARD_TEST_NGINX_RENDER_BIN:-}" ]; then
-	[ -x "$ABUSEGUARD_TEST_NGINX_RENDER_BIN" ] || fail "Rust renderer executable not found"
-	FAKE_NGINX_RENDER_BIN="$NGINX_LIBEXEC_DIR/fixture-engine"
-	FAKE_NGINX_RENDER_LOG="$TMP/nginx-render.log"
-	export FAKE_NGINX_RENDER_BIN FAKE_NGINX_RENDER_LOG
-	install -m 0755 "$ABUSEGUARD_TEST_NGINX_RENDER_BIN" "$FAKE_NGINX_RENDER_BIN"
-	cat > "$NGINX_LIBEXEC_DIR/caddy-abuseguard" <<'SH'
-#!/usr/bin/env bash
-printf '%s %s\n' "${1-}" "${2-}" >> "$FAKE_NGINX_RENDER_LOG"
-if [ "${FAKE_NGINX_RENDER_SITE_FAIL:-0}" = 1 ] && [ "${2-}" = site ]; then
-	exit 1
-fi
-exec "$FAKE_NGINX_RENDER_BIN" "$@"
-SH
-	chmod 0755 "$NGINX_LIBEXEC_DIR/caddy-abuseguard"
-	_nginx_rust_renderer_available || fail "fixture engine lacks nginx-render"
-else
-	! _nginx_rust_renderer_available || fail "bootstrap fixture unexpectedly loaded an engine"
-fi
-
+engine="${ABUSEGUARD_ENGINE_BIN:-$ROOT/engine-rs/target/release/caddy-abuseguard}"
+[ -x "$engine" ] || fail "Rust renderer executable not found"
 "$BASE/bin/nginx-master" &
 MASTER_PID=$!
 for _ in $(seq 1 50); do
@@ -192,7 +173,15 @@ if nginx_token_is_set; then fail "token reported as set before any write"; fi
 ok "token starts unset"
 
 # --- asset rendering --------------------------------------------------------
-nginx_install_assets "$ROOT" || fail "install_assets failed"
+# Upgrade with a legacy site before the installed engine exists.
+printf 'server {}\n' > "$NGINX_SITES_ENABLED/abuseguard-legacy.example.conf"
+expect_fail nginx_install_assets "$ROOT" "$BASE/missing-engine"
+[ ! -e "$NGINX_HTTP_CONF" ] || fail "missing engine produced a config"
+nginx_install_assets "$ROOT" "$engine" || fail "install_assets failed"
+sid="$(printf %s legacy.example | sha256sum | cut -c1-8)"
+grep -qF "legacy.example s_$sid;" "$NGINX_HTTP_CONF" || fail "legacy site map missing"
+rm -f -- "$NGINX_SITES_ENABLED/abuseguard-legacy.example.conf"
+install -m 0755 "$engine" "$NGINX_LIBEXEC_DIR/caddy-abuseguard"
 for f in "$NGINX_HTTP_CONF" "$NGINX_CF_TRUST_INCLUDE" "$NGINX_SELFTEST_CONF" \
 	"$NGINX_LOGROTATE" "$NGINX_DEPLOY_HOOK" "$NGINX_RUNTIME_PATH"; do
 	[ -f "$f" ] || fail "install_assets did not create $f"
@@ -273,20 +262,11 @@ grep -q -- '--deploy-hook' "$FAKE_CERTBOT_LOG" || fail "renewal deploy hook not 
 grep -qE -- '--nginx|--standalone|--webroot' "$FAKE_CERTBOT_LOG" && fail "HTTP-01 challenge mode used" || true
 [ "$(nginx_sites_lines)" = $'example.com\t127.0.0.1:3000' ] || fail "sites_lines output wrong"
 ok "site add issues DNS-01, validates, enables and reloads"
-if [ -n "${ABUSEGUARD_TEST_NGINX_RENDER_BIN:-}" ]; then
-	for action in validate-domain validate-upstream site; do
-		grep -qx "nginx-render $action" "$FAKE_NGINX_RENDER_LOG" ||
-			fail "fixture bypassed Rust action $action"
-	done
-	ok "site validation and rendering used the Rust engine"
-	if out="$(FAKE_NGINX_RENDER_SITE_FAIL=1 _nginx_render_site example.com 127.0.0.1:3000)"; then
-		fail "renderer error was silently replaced by a Bash config"
-	fi
-	[ -z "$out" ] || fail "renderer failure returned a partial config"
-	ok "Rust render failure does not fall back to Bash"
-else
-	ok "site rendered through bootstrap fallback"
+if out="$(NGINX_ACCESS_LOG=relative _nginx_render_site example.com 127.0.0.1:3000 2>/dev/null)"; then
+	fail "renderer accepted an invalid log path"
 fi
+[ -z "$out" ] || fail "renderer failure returned a partial config"
+ok "Rust render failure leaves no partial output"
 
 # duplicate add is refused and does not mint another cert
 certs_before="$(wc -l < "$FAKE_CERTBOT_LOG")"

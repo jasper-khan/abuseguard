@@ -286,11 +286,23 @@ cmp "$WHITELIST_EXPECTED" "$WHITELIST" || fail "valid candidate was not atomical
 # Panel token and site changes must expose systemctl failures and roll back files.
 for name in validate_caddyfile caddy_reload_or_restart caddy_restart_active \
 	domain_valid port_valid hostport_valid cf_is_set sites_lines proxy_mode \
-	nginx_runtime_load act_sites act_cftoken; do
+	nginx_runtime_load tui_action act_sites act_cftoken; do
 	extract_function "$name" "$ROOT/abuseguard.sh" >> "$FUNCTIONS"
 done
 # shellcheck disable=SC1090
 source "$FUNCTIONS"
+
+(
+	wl_apply() { :; }
+	printf '192.0.2.1 office\n# keep' > "$WHITELIST"
+	printf '192.0.2.1,invalid,2001:db8::1 2001:db8::1\n' | tui_action wl-add >/dev/null 2>&1
+	printf '192.0.2.1 office\n# keep\n2001:db8::1\n' > "$WHITELIST_EXPECTED"
+	cmp "$WHITELIST_EXPECTED" "$WHITELIST" || fail "batch add lost comments or retained duplicates"
+	tui_action wl-del 192.0.2.1 >/dev/null
+	printf '# keep\n2001:db8::1\n' > "$WHITELIST_EXPECTED"
+	cmp "$WHITELIST_EXPECTED" "$WHITELIST" || fail "annotated entry not removed"
+	if tui_action wl-del 192.0.2.1 >/dev/null 2>&1; then fail "stale deletion reported success"; fi
+)
 
 mkdir "$SITES_TEST"
 CADDY="$CADDY_MOCK"

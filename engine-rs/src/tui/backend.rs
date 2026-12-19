@@ -1,8 +1,9 @@
 // tui/backend.rs — Connects the TUI to status::collect_live and abuseguard.sh bridge commands.
+use crate::ssh_admin::{effective_auth, effective_ports, Auth};
 use crate::status::{self, Snapshot};
-use crate::tui::model::{HostInfo, LogsData, PanelData, PendingAction};
-use std::io::Write;
-use std::path::PathBuf;
+use crate::tui::model::{HostInfo, LogsData, PanelData, PendingAction, PortRule};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub fn collect_host_info() -> HostInfo {
@@ -82,6 +83,49 @@ pub fn parse_os_label(os_release: &str, debian_version: &str) -> String {
     out
 }
 
+fn load_lists(panel: &mut PanelData, dir: &Path) -> Result<(), String> {
+    let open = |name: &str| match status::open_regular(&dir.join(name)) {
+        Ok(file) => Ok(Some(BufReader::new(file))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{name}: {e}")),
+    };
+    if let Some(file) = open("whitelist")? {
+        for line in file.lines() {
+            let line = line.map_err(|e| format!("whitelist: {e}"))?;
+            let entry = crate::allow::entry_text(&line);
+            if !entry.is_empty() {
+                panel.whitelist.push(entry.into());
+            }
+        }
+    }
+    let Some(file) = open("firewall.nft")? else {
+        return Ok(());
+    };
+    let mut notes = std::collections::HashMap::new();
+    if let Some(file) = open("port-notes.tsv")? {
+        for line in file.lines() {
+            let line = line.map_err(|e| format!("port-notes.tsv: {e}"))?;
+            if let [proto, port, source, note] = line.split('\t').collect::<Vec<_>>().as_slice() {
+                notes.insert(
+                    [proto.to_string(), port.to_string(), source.to_string()],
+                    note.to_string(),
+                );
+            }
+        }
+    }
+    for rule in crate::config_render::firewall_ports(file)? {
+        let note = notes.remove(&rule).unwrap_or_default();
+        let [proto, port, source] = rule;
+        panel.firewall.ports.push(PortRule {
+            proto,
+            port,
+            source,
+            note,
+        });
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct ShellBackend {
     pub panel_script: PathBuf,
@@ -98,7 +142,21 @@ impl ShellBackend {
 
     pub fn load_all(&self) -> (Snapshot<'static>, Result<PanelData, String>) {
         let snapshot = status::collect_live(self.version);
-        let panel = self.query_json::<PanelData>("panel");
+        let panel = self.query_json::<PanelData>("panel").and_then(|mut panel| {
+            load_lists(&mut panel, Path::new("/etc/caddy-abuseguard"))?;
+            let config = status::run_probe("sshd", &["-T"])
+                .and_then(|out| String::from_utf8(out).ok())
+                .unwrap_or_default();
+            panel.ssh.ports = effective_ports(&config)
+                .unwrap_or_default()
+                .lines()
+                .map(String::from)
+                .collect();
+            panel.ssh.password_auth = effective_auth(&config, Auth::Password).into();
+            panel.ssh.pubkey_auth = effective_auth(&config, Auth::PublicKey).into();
+            panel.ssh.kbd_auth = effective_auth(&config, Auth::KeyboardInteractive).into();
+            Ok(panel)
+        });
         (snapshot, panel)
     }
 
@@ -274,5 +332,33 @@ impl ShellBackend {
             }
             Err(e) => (false, format!("等待命令输出失败：{}", e)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    #[test]
+    fn loads_whitelist_and_matches_port_notes_by_source() {
+        let dir = TempDir::new("panel-lists");
+        let root = dir.path();
+        std::fs::write(
+            root.join("whitelist"),
+            "127.0.0.0/8 # local\n::1\n# no newline",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("firewall.nft"),
+            "tcp dport 22 accept\nip6 saddr ::1 tcp dport 22 accept\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("port-notes.tsv"), "tcp\t22\t::1\tlocal ssh\n").unwrap();
+        let mut panel = PanelData::default();
+        load_lists(&mut panel, root).unwrap();
+        assert_eq!(panel.whitelist, ["127.0.0.0/8", "::1"]);
+        assert_eq!(panel.firewall.ports[0].note, "");
+        assert_eq!(panel.firewall.ports[1].note, "local ssh");
     }
 }

@@ -942,7 +942,7 @@ setup_nginx_proxy() {
 		|| die "Nginx 运行时助手缺少 nginx_validate。"
 	declare -F nginx_reload >/dev/null 2>&1 \
 		|| die "Nginx 运行时助手缺少 nginx_reload。"
-	nginx_install_assets "$SRC_DIR" \
+	nginx_install_assets "$SRC_DIR" "$STAGED_BIN" \
 		|| die "Nginx 配置/资源安装失败；安装未完成。"
 	nginx_validate \
 		|| die "Nginx 配置校验失败；安装未完成。"
@@ -1674,82 +1674,17 @@ normalize_caddy_file() {
 	"$CADDY_BIN" fmt --overwrite "$file" >/dev/null || { warn "无法格式化 Caddy 配置：$file"; return 1; }
 }
 
-# Compute stable anonymous site_id (`s_<8hex>`) matching util::site_id_for_domain.
-caddy_site_id_for_domain() {
-	local lower h=""
-	lower="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
-	if command -v sha256sum >/dev/null 2>&1; then
-		h="$(printf '%s' "$lower" | sha256sum | awk '{print substr($1, 1, 8)}')"
-	elif command -v openssl >/dev/null 2>&1; then
-		h="$(printf '%s' "$lower" | openssl dgst -sha256 | awk '{print substr($NF, 1, 8)}')"
-	fi
-	[ "${#h}" -eq 8 ] || return 1
-	printf 's_%s' "$h"
-}
-
-# Ensure a managed site file carries its stable anonymous site_id so upgraded
-# G1 sites never collide in behavior-analysis windows.
-ensure_site_id() {
-	local file="$1" base domain sid tmp
-	[ -f "$file" ] || return 0
-	base="$(basename "$file")"
-	[ "$base" != "_placeholder.caddy" ] || return 0
-	case "$base" in *.caddy) ;; *) return 0 ;; esac
-	grep -qE '^[[:space:]]*vars[[:space:]]+abuseguard_site_id[[:space:]]+s_[0-9a-f]{8}[[:space:]]*$' "$file" && return 0
-	grep -qE '^[[:space:]]*import[[:space:]]+abuseguard[[:space:]]*$' "$file" || return 0
-	domain="${base%.caddy}"
-	sid="$(caddy_site_id_for_domain "$domain")" || {
-		warn "无法为站点计算 site_id：$file"
-		return 1
-	}
-	tmp="$(mktemp)"
-	if ! awk -v sid="$sid" '
-		!inserted && /^[[:space:]]*import[[:space:]]+abuseguard[[:space:]]*$/ {
-			match($0, /^[[:space:]]*/)
-			print substr($0, RSTART, RLENGTH) "vars abuseguard_site_id " sid
-			inserted=1
-		}
-		{ print }
-		END { if (!inserted) exit 1 }
-	' "$file" > "$tmp"; then
-		rm -f "$tmp"
-		warn "无法为现有站点补齐 site_id：$file"
-		return 1
-	fi
-	install -m 0644 "$tmp" "$file"
-	rm -f "$tmp"
-	log "已为现有站点补齐匿名 site_id（$sid）：$file"
-}
-
-# A conservative uninstall keeps managed site files but removes this import.
-# Reinstalling must put those existing sites back under AbuseGuard protection
-# and ensure every upgraded site carries its stable anonymous site_id.
+# Only replace the private candidate after the staged engine has parsed it.
 ensure_site_protected() {
 	local file="$1" tmp
-	[ -f "$file" ] || return 0
-	[ "$(basename "$file")" != "_placeholder.caddy" ] || return 0
-	if ! grep -qE '^[[:space:]]*import[[:space:]]+abuseguard[[:space:]]*$' "$file"; then
-		tmp="$(mktemp)"
-		if ! awk '
-			!inserted && /^[[:space:]]*[^#].*\{[[:space:]]*(#.*)?$/ {
-				print
-				match($0, /^[[:space:]]*/)
-				print substr($0, RSTART, RLENGTH) "\timport abuseguard"
-				inserted=1
-				next
-			}
-			{ print }
-			END { if (!inserted) exit 1 }
-		' "$file" > "$tmp"; then
-			rm -f "$tmp"
-			warn "无法为现有站点恢复 AbuseGuard 防护：$file"
-			return 1
-		fi
-		install -m 0644 "$tmp" "$file"
-		rm -f "$tmp"
-		log "已恢复现有站点的 AbuseGuard 防护：$file"
+	[ -f "$file" ] && [ "${file##*/}" != _placeholder.caddy ] || return 0
+	tmp="$(mktemp)" || return 1
+	if ! "${STAGED_BIN:-${ABUSEGUARD_MIGRATION_ENGINE:-$ENGINE_BIN}}" migrate-caddy-sites --protect "$file" > "$tmp" \
+		|| ! install -m 0644 "$tmp" "$file"; then
+		rm -f -- "$tmp"
+		return 1
 	fi
-	ensure_site_id "$file"
+	rm -f -- "$tmp"
 }
 
 # --- normalize sites into /etc/caddy/sites ----------------------------------
@@ -1816,7 +1751,7 @@ migrate_caddy_sites() {
 		migration_abort "$root" "$source" "无法格式化迁移后的 Caddyfile 候选；原 Caddyfile 和站点文件未改动。"
 	fi
 	for candidate_site in "$out_sites"/*.caddy; do
-		if ! ensure_site_id "$candidate_site"; then
+		if ! ensure_site_protected "$candidate_site"; then
 			migration_abort "$root" "$source" "无法为迁移后的站点候选补齐 site_id；原 Caddyfile 和站点文件未改动。"
 		fi
 		if ! normalize_caddy_file "$candidate_site"; then

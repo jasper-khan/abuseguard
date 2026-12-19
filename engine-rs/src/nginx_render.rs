@@ -121,9 +121,34 @@ fn render_site(
     ))
 }
 
+fn site_map(dir: &str) -> io::Result<String> {
+    let mut rows = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(domain) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("abuseguard-"))
+            .and_then(|s| s.strip_suffix(".conf"))
+            .filter(|d| valid_domain(d))
+        else {
+            continue;
+        };
+        if entry.path().try_exists()? {
+            let id = crate::util::site_id_for_domain(domain);
+            rows.push(format!("    {domain} {id};"));
+        }
+    }
+    rows.sort_unstable();
+    Ok(rows.join("\n"))
+}
+
 pub fn run(args: &[String]) {
     let result = match args {
         [mode] if mode == "supported" => Ok(Some("nginx-render-v1\n".to_string())),
+        [mode, dir] if mode == "site-map" => site_map(dir)
+            .map(Some)
+            .map_err(|_| "cannot read enabled Nginx sites"),
         [mode, domain] if mode == "validate-domain" => valid_domain(domain)
             .then_some(None)
             .ok_or("invalid Nginx site domain"),
@@ -135,7 +160,7 @@ pub fn run(args: &[String]) {
         }
         _ => {
             eprintln!(
-                "usage: nginx-render supported | validate-domain DOMAIN | validate-upstream HOST:PORT | site DOMAIN HOST:PORT LETSENCRYPT_DIR TRUST_INCLUDE ACCESS_LOG"
+                "usage: nginx-render supported | site-map DIR | validate-domain DOMAIN | validate-upstream HOST:PORT | site DOMAIN HOST:PORT LETSENCRYPT_DIR TRUST_INCLUDE ACCESS_LOG"
             );
             std::process::exit(2);
         }
@@ -248,45 +273,6 @@ mod tests {
         assert!(rendered.ends_with("    }\n}\n"));
         assert!(!rendered.contains("listen 80"));
         assert!(!rendered.contains(" combined;"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn generated_site_is_byte_identical_to_bootstrap_fallback() {
-        let domain = "foo-bar.example.com";
-        let upstream = "127.0.0.1:3000";
-        let letsencrypt = "/etc/letsencrypt fixture";
-        let trust_include = "/etc/nginx/snippets/abuseguard-cloudflare.conf";
-        let access_log = "/var/log/nginx/abuseguard-access.json";
-        let output = std::process::Command::new("bash")
-            .env_remove("BASH_ENV")
-            .args([
-                "--noprofile",
-                "--norc",
-                "-c",
-                r#"set -e
-source "$1"
-NGINX_LETSENCRYPT_DIR="$4"
-NGINX_CF_TRUST_INCLUDE="$5"
-NGINX_ACCESS_LOG="$6"
-_nginx_render_site_shell "$2" "$3""#,
-                "nginx-render-parity",
-            ])
-            .arg(
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../assets/nginx/runtime.sh"),
-            )
-            .args([domain, upstream, letsencrypt, trust_include, access_log])
-            .output()
-            .expect("bash must be available for the Nginx runtime parity test");
-
-        assert!(output.status.success(), "{:?}", output.stderr);
-        assert_eq!(
-            render_site(domain, upstream, letsencrypt, trust_include, access_log)
-                .unwrap()
-                .as_bytes(),
-            output.stdout,
-        );
     }
 
     #[test]

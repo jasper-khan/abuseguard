@@ -2,7 +2,7 @@
 // Like Go, fold IPv4-mapped IPv6 into IPv4 for comparison and display, but
 // preserve native IPv6 addresses, including loopback and unspecified.
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 #[derive(Clone)]
@@ -128,6 +128,69 @@ pub fn parse_allowlist_entry(value: &str) -> Result<AllowEntry, String> {
     }
 }
 
+pub fn entry_text(raw: &str) -> &str {
+    raw.trim().split([' ', '\t', '#']).next().unwrap_or("")
+}
+
+// Produce the whole candidate on stdout. Only the panel commits a validated file.
+pub fn run_edit(args: &[String]) {
+    let [path, action, rest @ ..] = args else {
+        crate::util::fatalf("usage: allowlist-edit FILE list|add|remove [ENTRY]");
+    };
+    let original = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| crate::util::fatalf(&format!("无法读取白名单：{e}")));
+    let entries = original.lines().map(entry_text).filter(|s| !s.is_empty());
+    let candidate = match (action.as_str(), rest) {
+        ("list", []) => entries.collect::<Vec<_>>().join("\n"),
+        ("remove", [target]) if !target.is_empty() => {
+            let kept: String = original
+                .split_inclusive('\n')
+                .filter(|line| entry_text(line) != target)
+                .collect();
+            if kept == original {
+                crate::util::fatalf("白名单条目不存在，请刷新后重试。");
+            }
+            kept
+        }
+        ("add", []) => {
+            let input = io::read_to_string(io::stdin())
+                .unwrap_or_else(|e| crate::util::fatalf(&format!("无法读取待添加条目：{e}")));
+            let mut seen: std::collections::HashSet<_> = entries.collect();
+            let mut output = original.clone();
+            let (mut added, mut skipped) = (0, 0);
+            for token in input
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|s| !s.is_empty())
+            {
+                if parse_allowlist_entry(token).is_err() {
+                    eprintln!("跳过(格式无效)：{token:?}");
+                    skipped += 1;
+                } else if !seen.insert(token) {
+                    eprintln!("跳过(已存在)：{token}");
+                    skipped += 1;
+                } else {
+                    if !output.is_empty() && !output.ends_with('\n') {
+                        output.push('\n');
+                    }
+                    output.push_str(token);
+                    output.push('\n');
+                    added += 1;
+                }
+            }
+            if added == 0 {
+                crate::util::fatalf("未新增有效条目。");
+            }
+            eprintln!("待添加 {added}，跳过 {skipped}。");
+            output
+        }
+        _ => crate::util::fatalf("usage: allowlist-edit FILE list|add|remove [ENTRY]"),
+    };
+    io::stdout()
+        .lock()
+        .write_all(candidate.as_bytes())
+        .unwrap_or_else(|e| crate::util::fatalf(&format!("无法输出白名单：{e}")));
+}
+
 #[derive(Clone)]
 pub struct Allowlist {
     ips: Vec<IpAddr>,
@@ -146,14 +209,7 @@ pub fn load_allowlist(path: &str) -> Result<Allowlist, String> {
     for line in BufReader::new(f).lines() {
         let raw = line.map_err(crate::util::io_err)?;
         line_no += 1;
-        let mut line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        // strip trailing inline comment / annotation
-        if let Some(i) = line.find(|c| c == ' ' || c == '\t' || c == '#') {
-            line = line[..i].trim();
-        }
+        let line = entry_text(&raw);
         if line.is_empty() {
             continue;
         }

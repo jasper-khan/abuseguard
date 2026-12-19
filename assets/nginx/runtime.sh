@@ -82,60 +82,12 @@ _nginx_copy_exec() {
 	fi
 }
 
-# A fresh install or a rollback can run this helper before the matching
-# engine is installed. Probe the exact installed binary, not PATH. A renderer
-# that advertises this protocol owns both the validation and the output; don't
-# silently replace a rejection or a write failure with shell-generated output.
-_nginx_rust_renderer_available() {
-	local engine="$NGINX_LIBEXEC_DIR/caddy-abuseguard" protocol
-	[ -x "$engine" ] || return 1
-	protocol="$("$engine" nginx-render supported 2>/dev/null)" || return 1
-	[ "$protocol" = nginx-render-v1 ]
-}
-
 _nginx_domain_valid() {
-	if _nginx_rust_renderer_available; then
-		"$NGINX_LIBEXEC_DIR/caddy-abuseguard" nginx-render validate-domain "$1" >/dev/null 2>&1
-	else
-		_nginx_domain_valid_shell "$1"
-	fi
+	"$NGINX_LIBEXEC_DIR/caddy-abuseguard" nginx-render validate-domain "$1" >/dev/null 2>&1
 }
 
 _nginx_upstream_valid() {
-	if _nginx_rust_renderer_available; then
-		"$NGINX_LIBEXEC_DIR/caddy-abuseguard" nginx-render validate-upstream "$1" >/dev/null 2>&1
-	else
-		_nginx_upstream_valid_shell "$1"
-	fi
-}
-
-_nginx_domain_valid_shell() {
-	local d="$1"
-	[ "${#d}" -ge 1 ] && [ "${#d}" -le 235 ] || return 1
-	case "$d" in
-		*[!a-z0-9.-]*|.*|*.|*..*) return 1 ;;
-	esac
-	printf '%s' "$d" | grep -qE '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$'
-}
-
-_nginx_upstream_valid_shell() {
-	local up="$1" host port label
-	case "$up" in
-		''|*[[:space:]]*|*[!A-Za-z0-9.:_-]*) return 1 ;;
-	esac
-	[ "${#up}" -le 253 ] || return 1
-	case "$up" in *:*) ;; *) return 1 ;; esac
-	host="${up%:*}"
-	port="${up##*:}"
-	case "$host" in ''|*:*|*[!A-Za-z0-9._-]*|.*|*.|*..*) return 1 ;; esac
-	case "$port" in ''|*[!0-9]*) return 1 ;; esac
-	[ "$port" -ge 1 ] 2>/dev/null && [ "$port" -le 65535 ] 2>/dev/null || return 1
-	local IFS=.
-	for label in $host; do
-		[ "${#label}" -ge 1 ] && [ "${#label}" -le 63 ] || return 1
-		case "$label" in -*|*-) return 1 ;; esac
-	done
-	return 0
+	"$NGINX_LIBEXEC_DIR/caddy-abuseguard" nginx-render validate-upstream "$1" >/dev/null 2>&1
 }
 
 _nginx_site_name() { printf 'abuseguard-%s' "$1"; }
@@ -339,73 +291,8 @@ _nginx_issue_cert() {
 }
 
 _nginx_render_site() {
-	if _nginx_rust_renderer_available; then
-		"$NGINX_LIBEXEC_DIR/caddy-abuseguard" nginx-render site "$1" "$2" \
-			"$NGINX_LETSENCRYPT_DIR" "$NGINX_CF_TRUST_INCLUDE" "$NGINX_ACCESS_LOG"
-	else
-		_nginx_render_site_shell "$1" "$2"
-	fi
-}
-
-_nginx_site_id() {
-	local h=""
-	if command -v sha256sum >/dev/null 2>&1; then
-		h="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sha256sum | awk '{print substr($1, 1, 8)}')"
-	elif command -v openssl >/dev/null 2>&1; then
-		h="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | openssl dgst -sha256 | awk '{print substr($NF, 1, 8)}')"
-	fi
-	printf 's_%s' "$h"
-}
-
-# Retained for bootstrap, rollback and test fixtures that ship no engine.
-_nginx_render_site_shell() {
-	local domain="$1" upstream="$2" name site_id sni_re
-	name="$(_nginx_site_name "$domain")"
-	site_id="$(_nginx_site_id "$domain")"
-	printf 'server {\n'
-	printf '    listen 443 ssl http2;\n'
-	printf '    listen [::]:443 ssl http2;\n'
-	printf '    server_name %s;\n' "$domain"
-	printf '    ssl_certificate "%s/live/%s/fullchain.pem";\n' "$NGINX_LETSENCRYPT_DIR" "$name"
-	printf '    ssl_certificate_key "%s/live/%s/privkey.pem";\n' "$NGINX_LETSENCRYPT_DIR" "$name"
-	printf '    ssl_protocols TLSv1.2 TLSv1.3;\n'
-	printf '    include "%s";\n' "$NGINX_CF_TRUST_INCLUDE"
-	printf '    set $abuseguard_site_id "%s";\n' "$site_id"
-	printf '    access_log "%s" abuseguard_json;\n' "$NGINX_ACCESS_LOG"
-	printf '    client_max_body_size 0;\n'
-	printf '    # Caddy returns 404 for a Host it does not serve; the first site\n'
-	printf '    # becomes the default vhost, so reject unknown Hosts/SNI here\n'
-	printf '    # instead of proxying them to this site upstream. RFC 6066 makes\n'
-	printf '    # SNI case-insensitive while $ssl_server_name keeps client case.\n'
-	printf '    if ($http_host = "") {\n'
-	printf '        set $abuseguard_bad_host "1";\n'
-	printf '        return 404;\n'
-	printf '    }\n'
-	printf '    if ($host != %s) {\n' "$domain"
-	printf '        set $abuseguard_bad_host "1";\n'
-	printf '        return 404;\n'
-	printf '    }\n'
-	sni_re="$(printf '%s' "$domain" | sed 's/\./\\./g')"
-	printf '    if ($ssl_server_name !~* ^%s$) {\n' "$sni_re"
-	printf '        set $abuseguard_bad_host "1";\n'
-	printf '        return 404;\n'
-	printf '    }\n'
-	printf '    location / {\n'
-	printf '        proxy_pass http://%s;\n' "$upstream"
-	printf '        proxy_http_version 1.1;\n'
-	printf '        # Caddy streams and keeps idle upgraded/slow responses open;\n'
-	printf '        # Nginx defaults would buffer SSE and cut WS at 60 idle seconds.\n'
-	printf '        proxy_buffering off;\n'
-	printf '        proxy_read_timeout 1h;\n'
-	printf '        proxy_set_header Upgrade $http_upgrade;\n'
-	printf '        proxy_set_header Connection $abuseguard_connection_upgrade;\n'
-	printf '        proxy_set_header Host $http_host;\n'
-	printf '        proxy_set_header X-Real-IP $remote_addr;\n'
-	printf '        proxy_set_header X-Forwarded-For $remote_addr;\n'
-	printf '        proxy_set_header X-Forwarded-Proto $scheme;\n'
-	printf '        proxy_set_header X-Forwarded-Host $http_host;\n'
-	printf '    }\n'
-	printf '}\n'
+	"$NGINX_LIBEXEC_DIR/caddy-abuseguard" nginx-render site "$1" "$2" \
+		"$NGINX_LETSENCRYPT_DIR" "$NGINX_CF_TRUST_INCLUDE" "$NGINX_ACCESS_LOG"
 }
 
 nginx_add_site() {
@@ -628,7 +515,8 @@ _nginx_cf_ranges() {
 }
 
 nginx_install_assets() {
-	local src="${1-}" fallback ranges cidr traps_inc trap_cgi_inc existing_dom existing_sid
+	local src="${1-}" fallback ranges cidr traps_inc trap_cgi_inc site_map
+	local engine="${2:-$NGINX_LIBEXEC_DIR/caddy-abuseguard}"
 	if [ -z "$src" ] || [ ! -d "$src" ]; then
 		_nginx_err "用法：nginx_install_assets <源码根目录>"
 		return 2
@@ -644,6 +532,8 @@ nginx_install_assets() {
 		return 1
 	}
 
+	# The installer has verified the staged engine but has not replaced the live one.
+	site_map="$("$engine" nginx-render site-map "$NGINX_SITES_ENABLED")" || return 1
 	fallback="$src/assets/caddy/cloudflare-ips.fallback"
 	ranges="$(_nginx_cf_ranges "$fallback")"
 	traps_inc="${NGINX_TRAPS_INCLUDE:-$NGINX_SNIPPETS_DIR/abuseguard-traps.conf}"
@@ -704,11 +594,7 @@ map $status $abuseguard_status_class {
 map $server_name $abuseguard_site_id_fallback {
     default "";
 EOF
-		while IFS=$'\t' read -r existing_dom _; do
-			[ -n "$existing_dom" ] || continue
-			existing_sid="$(_nginx_site_id "$existing_dom")"
-			printf '    %s %s;\n' "$existing_dom" "$existing_sid"
-		done < <(nginx_sites_lines)
+		printf '%s\n' "$site_map"
 		cat <<'EOF'
 }
 

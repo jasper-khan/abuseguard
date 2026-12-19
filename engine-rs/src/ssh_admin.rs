@@ -12,7 +12,7 @@ const MAX_DROPINS: usize = 128;
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Auth {
+pub(crate) enum Auth {
     Password,
     PublicKey,
     KeyboardInteractive,
@@ -124,7 +124,7 @@ fn port_lines(source: &Source) -> Result<Vec<(usize, u16)>> {
     Ok(ports)
 }
 
-fn effective_ports(text: &str) -> Result<String> {
+pub(crate) fn effective_ports(text: &str) -> Result<String> {
     let mut ports = BTreeSet::new();
     for (key, arg) in text.lines().filter_map(directive) {
         if key.eq_ignore_ascii_case("port") {
@@ -137,7 +137,7 @@ fn effective_ports(text: &str) -> Result<String> {
     Ok(ports.into_iter().map(|p| format!("{p}\n")).collect())
 }
 
-fn effective_auth(text: &str, auth: Auth) -> &'static str {
+pub(crate) fn effective_auth(text: &str, auth: Auth) -> &'static str {
     let mut matches = text
         .lines()
         .filter_map(directive)

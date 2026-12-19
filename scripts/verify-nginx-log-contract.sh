@@ -20,6 +20,7 @@
 #     traffic (/phpmyadmin, /cgi-bin) is never banned
 #   - rotation recreates the log and Postfix-style reload reopens it
 #
+# Requires a release engine build (or ABUSEGUARD_ENGINE_BIN).
 # Requires root (network namespace), nginx, rustsentinel, curl, openssl,
 # python3 and logrotate. CI runs this on Ubuntu with real packages.
 set -euo pipefail
@@ -140,6 +141,7 @@ NGINX_ACCESS_LOG="$TMP/log/abuseguard-access.json"
 NGINX_LOGROTATE="$TMP/logrotate-abuseguard-nginx"
 NGINX_LETSENCRYPT_DIR="$TMP/letsencrypt"
 NGINX_LIBEXEC_DIR="$TMP/libexec"
+install -m 0755 "${ABUSEGUARD_ENGINE_BIN:-$REPO_ROOT/engine-rs/target/release/caddy-abuseguard}" "$NGINX_LIBEXEC_DIR/caddy-abuseguard"
 NGINX_DEPLOY_HOOK="$TMP/libexec/abuseguard-nginx-deploy"
 NGINX_RUNTIME_PATH="$TMP/libexec/abuseguard-nginx.sh"
 AG_NGINX_CONF_DIR="$TMP/agconf"

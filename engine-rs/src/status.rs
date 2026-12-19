@@ -1,6 +1,6 @@
 // The panel's status snapshot: bounded, read-only probes and a versioned JSON
 // shape. Null means unavailable; absence is only false after a successful read.
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -15,6 +15,22 @@ const METADATA_LIMIT: usize = 64 * 1024;
 const FEED_LIMIT: u64 = 8 * 1024 * 1024;
 const JAILS: [&str; 3] = ["web", "sshd", "manual"];
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct BannedItem {
+    pub jail: String,
+    pub ip: String,
+}
+
+#[derive(Deserialize)]
+struct SentinelStatus {
+    #[serde(default)]
+    state: String,
+    active_bans: u64,
+    jails: BTreeMap<String, u64>,
+    #[serde(default)]
+    bans: Vec<BannedItem>,
+}
+
 #[derive(Serialize, Debug, Clone)]
 pub struct Snapshot<'a> {
     pub schema_version: u8,
@@ -26,6 +42,9 @@ pub struct Snapshot<'a> {
     pub intel_table_present: Option<bool>,
     pub jails: BTreeMap<&'static str, Option<u64>>,
     pub banned_total: Option<u64>,
+    // Keep IPs in the interactive view only, never in the public status JSON.
+    #[serde(skip)]
+    pub banned: Vec<BannedItem>,
     pub intel: Intel,
 }
 
@@ -71,6 +90,7 @@ impl<'a> Snapshot<'a> {
             intel_table_present: None,
             jails,
             banned_total: None,
+            banned: Vec::new(),
             intel: Intel::default(),
         }
     }
@@ -91,13 +111,7 @@ pub fn run(args: &[String], version: &str) {
         crate::util::logf("usage: caddy-abuseguard status --json");
         std::process::exit(2);
     }
-    let config_path = crate::config::config_path();
-    let stats = collect(
-        Path::new(&config_path),
-        version,
-        OffsetDateTime::now_utc(),
-        &run_probe,
-    );
+    let stats = collect_live(version);
     let mut stdout = io::stdout().lock();
     if serde_json::to_writer(&mut stdout, &stats).is_err() || stdout.write_all(b"\n").is_err() {
         crate::util::logf("status: could not write JSON");
@@ -171,10 +185,17 @@ fn collect<'a>(
         )
     });
 
-    let (jails, banned_total) = match sentinel_status {
-        Some((j, total)) => (j, Some(total)),
-        None => (JAILS.into_iter().map(|j| (j, None)).collect(), None),
-    };
+    let jails = JAILS
+        .into_iter()
+        .map(|j| {
+            (
+                j,
+                sentinel_status
+                    .as_ref()
+                    .and_then(|s| s.jails.get(j).copied()),
+            )
+        })
+        .collect();
 
     Snapshot {
         schema_version: 2,
@@ -185,7 +206,8 @@ fn collect<'a>(
         firewall_table_present: tables.map(|t| t.0),
         intel_table_present: tables.map(|t| t.1),
         jails,
-        banned_total,
+        banned_total: sentinel_status.as_ref().map(|s| s.active_bans),
+        banned: sentinel_status.map(|s| s.bans).unwrap_or_default(),
         intel,
     }
 }
@@ -236,19 +258,9 @@ fn parse_unit(b: &[u8]) -> Unit {
     Unit { state, next }
 }
 
-fn parse_sentinel(b: &[u8]) -> Option<(BTreeMap<&'static str, Option<u64>>, u64)> {
-    let v: Value = serde_json::from_slice(b).ok()?;
-    if v["state"].as_str() == Some("degraded") {
-        return None;
-    }
-    let total = v["active_bans"].as_u64()?;
-    let jails_obj = v["jails"].as_object()?;
-    let mut jails = BTreeMap::new();
-    for j in JAILS {
-        let count = jails_obj.get(j).and_then(Value::as_u64);
-        jails.insert(j, count);
-    }
-    Some((jails, total))
+fn parse_sentinel(b: &[u8]) -> Option<SentinelStatus> {
+    let status: SentinelStatus = serde_json::from_slice(b).ok()?;
+    (status.state != "degraded").then_some(status)
 }
 
 fn parse_tables(b: &[u8]) -> Option<(bool, bool)> {
@@ -277,7 +289,7 @@ fn age_hours(value: &Value, now: OffsetDateTime) -> Option<u64> {
     (at <= now).then_some((now - at).whole_hours() as u64)
 }
 
-fn open_regular(path: &Path) -> io::Result<File> {
+pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(target_os = "linux")]
@@ -330,7 +342,7 @@ const SENTINEL_PROBE_MAX_OUTPUT: usize = 4 * 1024 * 1024;
 // nftables 1.0.x caches large threat-intel sets on `list tables`, which can exceed 1.5s on 1-vCPU hosts.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(5000);
 
-fn run_probe(program: &str, args: &[&str]) -> Option<Vec<u8>> {
+pub(crate) fn run_probe(program: &str, args: &[&str]) -> Option<Vec<u8>> {
     let limit = if program == "rustsentinel" {
         SENTINEL_PROBE_MAX_OUTPUT
     } else {
@@ -447,11 +459,11 @@ mod tests {
     #[test]
     fn parses_rustsentinel_status_json_and_rejects_degraded() {
         let ok = br#"{"schema_version":1,"state":"ok","active_bans":7,"jails":{"web":3,"sshd":2,"manual":2}}"#;
-        let (jails, total) = parse_sentinel(ok).unwrap();
-        assert_eq!(total, 7);
-        assert_eq!(jails["web"], Some(3));
-        assert_eq!(jails["sshd"], Some(2));
-        assert_eq!(jails["manual"], Some(2));
+        let status = parse_sentinel(ok).unwrap();
+        assert_eq!(status.active_bans, 7);
+        assert_eq!(status.jails["web"], 3);
+        assert_eq!(status.jails["sshd"], 2);
+        assert_eq!(status.jails["manual"], 2);
         assert!(parse_sentinel(br#"{"state":"degraded","active_bans":0,"jails":{}}"#).is_none());
     }
 
@@ -473,15 +485,20 @@ mod tests {
         std::fs::write(root.join("intel-last-sync.txt"), br#"{"generated_at":"2026-01-12T00:00:00Z"}"#).unwrap();
         std::fs::write(root.join("intel-applied.json"), br#"{"applied_at":"2026-01-12T01:30:00Z","intel_entries":1}"#).unwrap();
         let now = OffsetDateTime::parse("2026-01-12T03:00:00Z", &Rfc3339).unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
         let query = |program: &str, args: &[&str]| match (program, args) {
             ("systemctl", [.., "nginx.service" | "rustsentinel.service"]) =>
                 Some(b"LoadState=loaded\nActiveState=active\n".to_vec()),
             ("systemctl", [.., "certbot.timer"]) =>
                 Some(b"LoadState=loaded\nActiveState=inactive\n".to_vec()),
             ("nft", ["-t", "-j", "list", "chains", "inet"]) => Some(br#"{"nftables":[{"chain":{"family":"inet","table":"caddy_abuseguard","name":"input"}}]}"#.to_vec()),
-            ("rustsentinel", ["status", "--json"]) => Some(
-                br#"{"schema_version":1,"state":"ok","active_bans":9,"jails":{"web":4,"sshd":5,"manual":0}}"#.to_vec(),
-            ),
+            ("rustsentinel", ["status", "--json"]) => {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let bans = vec![json!({"jail":"sshd","ip":"2001:db8::/64"}); 5000];
+                Some(serde_json::to_vec(&json!({
+                    "state":"ok", "active_bans":5000, "jails":{"web":0,"sshd":5000,"manual":0}, "bans":bans
+                })).unwrap())
+            }
             _ => None,
         };
         let snapshot = collect(&config, "1.3.0", now, &query);
@@ -493,10 +510,14 @@ mod tests {
         assert_eq!(value["timers"]["certbot"]["state"], "inactive");
         assert_eq!(value["firewall_table_present"], true);
         assert_eq!(value["intel_table_present"], false);
-        assert_eq!(value["jails"]["sshd"], 5);
-        assert_eq!(value["jails"]["web"], 4);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(snapshot.banned.len(), 5000);
+        assert_eq!(snapshot.banned[4999].ip, "2001:db8::/64");
+        assert!(value.get("banned").is_none() && value.get("bans").is_none());
+        assert_eq!(value["jails"]["sshd"], 5000);
+        assert_eq!(value["jails"]["web"], 0);
         assert_eq!(value["jails"]["manual"], 0);
-        assert_eq!(value["banned_total"], 9);
+        assert_eq!(value["banned_total"], 5000);
         assert_eq!(
             value["intel"],
             json!({"local_entries":2,"synced_age_hours":3,"applied_entries":1,"applied_age_hours":1})

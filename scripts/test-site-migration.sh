@@ -207,7 +207,7 @@ extract_function() {
 		printing && /^}$/ { exit }
 	' "$ROOT/install.sh"
 }
-for name in cleanup_temp_tree normalize_caddy_file caddy_site_id_for_domain ensure_site_id ensure_site_protected migration_abort migrate_caddy_sites; do
+for name in cleanup_temp_tree normalize_caddy_file ensure_site_protected migration_abort migrate_caddy_sites; do
 	extract_function "$name" >> "$FUNCTIONS"
 done
 

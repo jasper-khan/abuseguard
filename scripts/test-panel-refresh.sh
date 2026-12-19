@@ -381,8 +381,7 @@ CADDY
 	echo "Caddy panel renderer fixture passed"
 fi
 
-# TUI bridge regression checks: IPv6 bans, trailing-comment whitelist, large
-# banned list (>128 KiB), SSH key identity guard, private mktemp updater,
+# TUI bridge regression checks: system probes, SSH key identity guard, private mktemp updater,
 # wl-edit failure propagation, and port-note save failure reporting.
 tui_tmp="$(mktemp -d)"
 (
@@ -415,36 +414,17 @@ tui_tmp="$(mktemp -d)"
 		echo "fixed /tmp script path found" >&2; exit 1
 	fi
 
-	# 2. Trailing-comment whitelist + IPv6 banned list + large (>128 KiB) banned payload.
-	printf '127.0.0.0/8\n::1\n# trailing comment without newline' > "$WHITELIST"
+	# 2. Rust collects bans, whitelist, ports and sshd settings. Exercise the remaining system probes.
 	proxy_mode() { echo caddy; }
-	sites_lines() { :; }
+	sites_lines() { printf 'example.com\t127.0.0.1:3000\n'; }
 	cf_is_set() { return 1; }
-	nft() { return 1; }
-	firewall_running() { return 1; }
-	firewall_ports() { printf 'tcp 22 any\n'; }
-	firewall_check_conflicts() { :; }
+	firewall_check_conflicts() { echo 'conflict' >&2; return 1; }
 	systemctl() { return 1; }
-	intel_table_present() { return 1; }
-	ssh_current_ports() { echo 22; }
-	ssh_auth_state() { echo on; }
 	root_password_login_ready() { return 0; }
-	root_key_login_ready() { return 0; }
-	JAILS="web sshd manual"
-	rustsentinel() {
-		printf '{"schema_version":1,"daemon":"running","state":"ok","bans":[{"jail":"sshd","ip":"192.0.2.3"},{"jail":"sshd","ip":"2001:db8::/64"}]}\n'
-	}
 	panel_out="$(tui_data panel)"
-	[ "$(printf '%s' "$panel_out" | jq -r '.whitelist | join(",")')" = '127.0.0.0/8,::1' ]
-	[ "$(printf '%s' "$panel_out" | jq -r '.banned | map(.ip) | join(",")')" = '192.0.2.3,2001:db8::/64' ]
-
-	# Large banned list (>200 KiB JSON, exceeding Linux 128 KiB MAX_ARG_STRLEN).
-	big_json="$(awk 'BEGIN { printf "{\"bans\":["; for (i = 0; i < 5000; i++) printf "%s{\"jail\":\"web\",\"ip\":\"198.51.%d.%d\"}", (i?",":""), int(i / 256), i % 256; printf "]}\n" }')"
-	rustsentinel() {
-		printf '%s\n' "$big_json"
-	}
-	big_out="$(tui_data panel)"
-	[ "$(printf '%s' "$big_out" | jq '.banned | length')" = 5000 ]
+	printf '%s' "$panel_out" | jq -e '
+		.sites[0].upstream == "127.0.0.1:3000" and .firewall.conflicts == ["conflict"]
+		and .ssh.root_pw_ready and .cf_token_set == false' >/dev/null
 
 	# 3. SSH key deletion must refuse when authorized_keys order drifted, and concurrent add/remove must serialize via lock.
 	k1='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKeyOneFixtureDataForTest one@test'

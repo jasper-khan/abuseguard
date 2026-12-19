@@ -158,15 +158,11 @@ pub struct CertItem {
     pub status: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct PortRule {
-    #[serde(default)]
     pub proto: String,
-    #[serde(default)]
     pub port: String,
-    #[serde(default)]
     pub source: String,
-    #[serde(default)]
     pub note: String,
 }
 
@@ -196,31 +192,15 @@ impl PortRule {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct FirewallData {
     #[serde(default)]
-    pub nft_available: bool,
-    #[serde(default)]
-    pub running: bool,
-    #[serde(default)]
     pub boot_enabled: bool,
     #[serde(default)]
     pub ipv4_in: bool,
     #[serde(default)]
     pub ipv6_in: bool,
-    #[serde(default)]
-    pub intel_running: bool,
-    #[serde(default)]
-    pub intel_entries: String,
-    #[serde(default)]
+    #[serde(skip)]
     pub ports: Vec<PortRule>,
     #[serde(default)]
     pub conflicts: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct BannedItem {
-    #[serde(default)]
-    pub jail: String,
-    #[serde(default)]
-    pub ip: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -269,13 +249,13 @@ impl SshKeyItem {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SshData {
-    #[serde(default)]
+    #[serde(skip)]
     pub ports: Vec<String>,
-    #[serde(default)]
+    #[serde(skip)]
     pub password_auth: String,
-    #[serde(default)]
+    #[serde(skip)]
     pub pubkey_auth: String,
-    #[serde(default)]
+    #[serde(skip)]
     pub kbd_auth: String,
     #[serde(default)]
     pub root_pw_ready: bool,
@@ -299,9 +279,7 @@ pub struct PanelData {
     pub certs: Vec<CertItem>,
     #[serde(default)]
     pub firewall: FirewallData,
-    #[serde(default)]
-    pub banned: Vec<BannedItem>,
-    #[serde(default)]
+    #[serde(skip)]
     pub whitelist: Vec<String>,
     #[serde(default)]
     pub ssh: SshData,
@@ -898,31 +876,27 @@ impl App {
     }
 
     fn settings_firewall_rows(&self) -> Vec<SettingsRow> {
-        let (fw_txt, fw_tone) = if !self.panel.firewall.nft_available {
-            ("无法访问 nftables", RowTone::Err)
-        } else if self.panel.firewall.running {
-            ("nftables 运行中", RowTone::Ok)
-        } else {
-            ("未就绪", RowTone::Warn)
+        let (fw_txt, fw_tone) = match self.snapshot.firewall_table_present {
+            Some(true) => ("nftables 运行中", RowTone::Ok),
+            Some(false) => ("未就绪", RowTone::Warn),
+            None => ("无法访问 nftables", RowTone::Err),
         };
         let (boot_txt, boot_tone) = if self.panel.firewall.boot_enabled {
             ("已开启", RowTone::Ok)
         } else {
             ("未开启", RowTone::Err)
         };
-        let (intel_txt, intel_tone) = if self.panel.firewall.intel_running {
-            (
-                self.panel
-                    .firewall
-                    .intel_entries
-                    .parse::<u64>()
-                    .ok()
+        let (intel_txt, intel_tone) = match self.snapshot.intel_table_present {
+            Some(true) => (
+                self.snapshot
+                    .intel
+                    .applied_entries
                     .map(|n| format!("{} 条已生效", format_thousands(n)))
                     .unwrap_or_else(|| "运行中".to_string()),
                 RowTone::Ok,
-            )
-        } else {
-            ("未应用".to_string(), RowTone::Warn)
+            ),
+            Some(false) => ("未应用".to_string(), RowTone::Warn),
+            None => ("未知".to_string(), RowTone::Warn),
         };
 
         let mut rows = vec![
@@ -1039,7 +1013,10 @@ impl App {
             label: "封禁 IP 与白名单管理".to_string(),
             detail: format!(
                 "{} 条封禁 · {} 条白名单",
-                self.panel.banned.len(),
+                self.snapshot
+                    .banned_total
+                    .map(format_thousands)
+                    .unwrap_or_else(|| "未知".into()),
                 self.panel.whitelist.len()
             ),
             value: "按 3 直达 ->".to_string(),
@@ -1078,7 +1055,7 @@ impl App {
             SettingsRow::Section("封禁与白名单概览".to_string()),
             SettingsRow::Pair {
                 l_label: "活跃行为封禁".to_string(),
-                l_value: format!("{} 条（累计 {}）", self.panel.banned.len(), banned_total),
+                l_value: format!("{banned_total} 条"),
                 l_tone: RowTone::Normal,
                 r_label: "RustSentinel".to_string(),
                 r_value: rs_txt.to_string(),
@@ -1093,7 +1070,7 @@ impl App {
                 r_tone: RowTone::Muted,
             },
             SettingsRow::Blank,
-            SettingsRow::Section(format!("封禁 IP 管理（{}）", self.panel.banned.len())),
+            SettingsRow::Section(format!("封禁 IP 管理（{banned_total}）")),
             SettingsRow::Item {
                 label: "+ 立即封禁 IP".to_string(),
                 detail: String::new(),
@@ -1109,7 +1086,12 @@ impl App {
                 action: SettingsAction::UnbanIpPrompt,
             },
         ];
-        if self.panel.banned.is_empty() {
+        if self.snapshot.banned_total != Some(self.snapshot.banned.len() as u64) {
+            rows.push(SettingsRow::Note {
+                text: "无法完整读取 RustSentinel 封禁明细。".to_string(),
+                tone: RowTone::Warn,
+            });
+        } else if self.snapshot.banned.is_empty() {
             rows.push(SettingsRow::Note {
                 text: "当前没有活跃行为封禁（威胁情报名单在内核独立拦截）。".to_string(),
                 tone: RowTone::Muted,
@@ -1120,7 +1102,7 @@ impl App {
                 c2: "触发规则（Jail）".to_string(),
                 c3: String::new(),
             });
-            for (i, b) in self.panel.banned.iter().enumerate() {
+            for (i, b) in self.snapshot.banned.iter().enumerate() {
                 rows.push(SettingsRow::Item {
                     label: b.ip.clone(),
                     detail: b.jail.clone(),
@@ -1793,7 +1775,7 @@ impl App {
             }
             SettingsAction::GoBlocklist => self.switch_tab(Tab::Blocklist),
             SettingsAction::UnbanSelected(idx) => {
-                if let Some(item) = self.panel.banned.get(idx) {
+                if let Some(item) = self.snapshot.banned.get(idx) {
                     let ip = item.ip.clone();
                     self.modal = Some(Modal::Confirm(ConfirmModal {
                         title: format!("解封 IP：{}", ip),

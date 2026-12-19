@@ -22,7 +22,7 @@ trap cleanup EXIT
 # Native binaries (Windows here, Linux in CI) must receive native paths inside
 # config/env; cygpath converts only when it exists.
 native_path() { command -v cygpath >/dev/null 2>&1 && cygpath -m "$1" || printf '%s' "$1"; }
-for name in act_ban wl_valid; do
+for name in act_ban wl_valid tui_action; do
 	awk -v signature="$name() {" '
 		index($0, signature) == 1 { printing=1 }
 		printing { print }

@@ -16,7 +16,7 @@
 - **engine** (`/usr/local/libexec/caddy-abuseguard`) — a small Rust binary with a locked dependency set. It validates the allowlist/feed, syncs the feed, flushes the report queue, and hosts the root-only `policy-apply` subcommand. Sync, report and enqueue stay unprivileged; only `policy-apply` touches nftables/fail2ban.
 - **root policy applier** (`caddy-abuseguard policy-apply`; run by the `caddy-abuseguard-policy.service` oneshot) — validates the whitelist and feed in-process under a root-owned lock, applies the independent intel table in one nft transaction, generates the fail2ban `ignoreip`, and writes the root-owned boot snapshot.
 - **systemd units** — `caddy-abuseguard-sync.timer` (6h) runs the unprivileged sync command under a root oneshot that invokes the applier afterwards; `caddy-abuseguard-report.timer` flushes the report queue; `caddy-abuseguard-policy.service` restores the intel policy at boot.
-- **panel** (`ag`) — a numbered bash TUI over the above.
+- **panel** (`ag`) — a Rust TUI and a classic Bash menu sharing one action dispatcher.
 
 Installation and updates apply the host input firewall through the panel's noninteractive `ag --firewall-apply` entry and enable boot restoration. Its only persistent state is `/etc/caddy-abuseguard/firewall.nft`; `caddy-abuseguard-firewall.service` loads it at boot. `caddy-abuseguard-policy.service` runs at boot too and restores the native allowlist + intel policy from its root-owned snapshot; install/update applies both after validation. Initial rules allow detected SSH ports, TCP 443 and UDP 443; TCP 80 requires an explicit allowance. Updates preserve saved port choices and add current SSH ports. The panel manages TCP/UDP port allow rules in a dedicated `inet caddy_abuseguard` table, with a default-drop input policy and exceptions for established connections, loopback, ICMP and DHCP. An allow rule may optionally match a source IPv4 or IPv6 address or CIDR; one port can carry several source rules, and closing a rule selects it by number. Two persisted family flags gate inbound traffic: IPv4 is enabled by default and IPv6 is disabled by default, and a disabled family is dropped before the allow rules while established connections, loopback, ICMP, and DHCP remain. Disabling the current SSH session family requires explicit confirmation. Reapplying rules and reinstalling never widen an existing source restriction, and a new SSH port inherits the old port's sources. Port edits validate with `nft -c` and replace only that table in one transaction. IP bans continue to use Fail2Ban, so there is no second ban database or allowlist implementation.
 
@@ -126,14 +126,15 @@ An engine is built only for a version tag and remains immutable under that relea
 
 ### 面板的 Rust 子命令
 
-面板继续由 Shell 负责交互和系统操作的顺序；同一个引擎负责状态采集与
-候选配置生成。不新增守护进程、二进制或权限：
+默认 Rust TUI 和经典菜单共用同一套操作。Shell 负责系统命令、原生校验和回滚。
+Rust 负责状态采集、名单处理与候选配置生成，不新增守护进程、二进制或权限。
 
-- `status --json` 输出 schema version 1 的只读状态快照。不能可靠读取的
-  状态或计数为 JSON `null`，不会猜测成关闭、未运行或 0。
-- `firewall-render`、`caddy-render` 和 `nginx-render` 校验并生成候选配置，
-  由现有流程继续调用 nftables、Caddy 或 Nginx 的原生校验，按原顺序应用、
-  重载和回滚。Nginx 安装早期尚未切换引擎时使用兼容路径。
+- `status --json` 输出 schema version 2 的只读快照。不可用的计数和状态为
+  JSON `null`。TUI 每次刷新只查一次 RustSentinel，封禁 IP 明细只留在交互面板。
+- `firewall-ports` 与 `firewall-render` 负责受管端口规则的解析和生成。
+  `allowlist-edit` 生成白名单候选内容，由面板完整校验、原子替换并应用。
+- Caddy 迁移和 Nginx 旧站点映射使用已校验的暂存引擎。安装后由
+  `caddy-render` 和 `nginx-render` 生成新站点配置。
 - 安装和发版都检查引擎是否能运行并报告预期版本。Caddy-only 刷新不替换已
   发布的引擎；Go 历史发布包仍保留原始来源信息。
 

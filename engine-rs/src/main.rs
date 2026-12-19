@@ -42,6 +42,7 @@ fn main() {
         }
         "cloudflare" => std::process::exit(cloudflare::run(&rest)),
         "allowlist-validate" => run_allowlist_validate(&rest),
+        "allowlist-edit" => allow::run_edit(&rest),
         "allowlist-check" => run_allowlist_check(&rest),
         "policy-apply" => policy::run_policy_apply(&rest),
         "migrate-caddy-sites" => site_migration::run(&rest),
@@ -50,6 +51,7 @@ fn main() {
         "ssh-admin" => ssh_admin::run(&rest),
         "status" => status::run(&rest, VERSION),
         "tui" => tui::run(&rest, VERSION),
+        "firewall-ports" if rest.is_empty() => config_render::run_firewall_ports(),
         "firewall-render" => config_render::run_firewall_render(&rest),
         "nginx-render" => nginx_render::run(&rest),
         "caddy-render" => caddy_render::run(&rest),
@@ -62,7 +64,7 @@ fn main() {
 }
 
 fn usage() {
-    logf("subcommands: analyze [--once|--watch|--summary|replay|explain] | cloudflare <ban|unban|reconcile|status> | sync-intel | allowlist-validate (--entry <IP/CIDR> | --file <path>) | allowlist-check --ip <IP> | policy-apply (root, Linux) | status --json | tui [--panel <path>] | firewall-render | nginx-render | caddy-render | migrate-caddy-sites | config-transaction | install-inventory | ssh-admin | version");
+    logf("subcommands: analyze [--once|--watch|--summary|replay|explain] | cloudflare <ban|unban|reconcile|status> | sync-intel | allowlist-validate (--entry <IP/CIDR> | --file <path>) | allowlist-edit FILE list|add|remove [ENTRY] | allowlist-check --ip <IP> | policy-apply (root, Linux) | status --json | tui [--panel <path>] | firewall-ports | firewall-render | nginx-render | caddy-render | migrate-caddy-sites | config-transaction | install-inventory | ssh-admin | version");
 }
 
 fn must_config() -> config::Config {
